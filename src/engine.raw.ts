@@ -1,0 +1,531 @@
+export const PCARE_URL = 'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Login';
+
+/** True for any page on the BPJS domain (the mobile login redirects across subdomains). */
+export function isPcareUrl(url: string): boolean {
+  return /^https:\/\/([\w-]+\.)*bpjs-kesehatan\.go\.id(\/|$)/.test(url);
+}
+
+export const DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36';
+
+/**
+ * Faithful port of the Chrome extension's `content.js` (v1.4.1) engine, as
+ * specified in ANDROID_PORT.md section 6.4. Only the storage/messaging surface
+ * changes:
+ *
+ *   - `chrome.storage.local.get(null)`  -> `getState()` over the RN bridge
+ *   - `chrome.storage.local.set(...)`   -> `set(key, value)` over the RN bridge
+ *   - `chrome.runtime.sendMessage`      -> `post({type, ...})`
+ *   - the number-API `fetch` moves to React Native (WebView CORS)
+ *
+ * Every selector, timeout, and state-machine rule is copied verbatim so the
+ * DOM contract stays in sync with the extension.
+ */
+export const ENGINE_SOURCE = `(() => {
+  if (window.__pcareHelperLoaded) return;
+  window.__pcareHelperLoaded = true;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let running = false;
+  let pendingNumber = null;
+  let abortReason = null;
+
+  // ---- bridge (replaces chrome.storage + runtime messaging) ----
+  // Every message is sent over BOTH available channels — the native
+  // postMessage interface and a custom-scheme navigation the app cancels —
+  // so delivery works even when one of them is unreliable on a device. The
+  // app deduplicates by ctx + seq. Scheme navigation is skipped while the page
+  // is still loading and identical status messages are dropped so the fallback
+  // channel never sits in a hot loop.
+  const ctx = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+  let reqSeq = 0;
+  let msgSeq = 0;
+  const pending = {};
+  let lastStatus = null;
+  const post = (payload) => {
+    if (payload.type === 'status') {
+      if (payload.text === lastStatus) return;
+      lastStatus = payload.text;
+    }
+    const json = JSON.stringify(Object.assign({}, payload, { ctx: ctx, seq: ++msgSeq }));
+    const bridge =
+      window.ReactNativeWebView &&
+      typeof window.ReactNativeWebView.postMessage === 'function';
+    if (bridge) {
+      try {
+        window.ReactNativeWebView.postMessage(json);
+      } catch (e) {
+        console.error('postMessage failed', e);
+      }
+    }
+    if (document.readyState !== 'loading') {
+      try {
+        window.location.href = 'pcarehelper://msg/' + encodeURIComponent(json);
+      } catch (e) {
+        console.error('scheme post failed', e);
+      }
+    }
+  };
+  const request = (payload, timeoutMs) => new Promise((resolve, reject) => {
+    const id = ++reqSeq;
+    let timer = null;
+    pending[id] = {
+      resolve: (value) => { if (timer) clearTimeout(timer); resolve(value); },
+      reject: (err) => { if (timer) clearTimeout(timer); reject(err); },
+    };
+    if (timeoutMs) {
+      timer = setTimeout(() => {
+        delete pending[id];
+        reject(new Error('Bridge timeout: ' + payload.type));
+      }, timeoutMs);
+    }
+    post(Object.assign({}, payload, { id: id }));
+  });
+  window.__pcareResolve = (id, result) => {
+    const req = pending[id];
+    if (req) { delete pending[id]; req.resolve(result); }
+  };
+
+  const getState = async () => JSON.parse(await request({ type: 'getState' }, 5000));
+  const set = async (key, value) => { await request({ type: 'setState', key: key, value: value }, 5000); };
+  const status = (text) => post({ type: 'status', text: text });
+  const log = (text) => post({ type: 'log', text: text });
+  const saveMap = async (key, obj) => set(key, JSON.stringify(obj));
+  const signalReady = () => {
+    post({ type: 'engineReady' });
+  };
+
+  // ---- number API (delegated to React Native to bypass WebView CORS) ----
+  async function getNum() {
+    const raw = await request({ type: 'fetchNumber' }, 16000);
+    const res = JSON.parse(raw);
+    if (!res || res.ok !== true || typeof res.numbers !== 'string' || !res.numbers.trim())
+      throw new Error('Number API returned no number');
+    return res.numbers;
+  }
+
+  // ---- date formatting ----
+  function formatTanggal(v) {
+    if (/^\\d{4}-\\d{2}-\\d{2}$/.test(v)) {
+      const parts = v.split('-');
+      return parts[2] + '-' + parts[1] + '-' + parts[0];
+    }
+    const d = new Date(v);
+    if (isNaN(d.getTime())) return v;
+    const p = (n) => (n < 10 ? '0' + n : '' + n);
+    return p(d.getDate()) + '-' + p(d.getMonth() + 1) + '-' + d.getFullYear();
+  }
+
+  // ---- form writes ----
+  function setField(id, val) {
+    const el = document.getElementById(id);
+    if (el) {
+      el.value = val;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+
+  function visibleAlerts() {
+    return [...document.querySelectorAll('.alert, .notify')]
+      .map((el) => (el.innerText || '').trim()).filter(Boolean);
+  }
+
+  // ---- search waiter (Turnstile + blocked-number detection) ----
+  async function waitSearch() {
+    let lastClick = 0;
+    for (let i = 0; i < 900; i++) {
+      if (abortReason) return abortReason;
+      const radio = document.querySelector('input[name="kunjSakitF"]');
+      if (radio && !radio.disabled) return 'ok';
+
+      const joined = visibleAlerts().join(' | ').toUpperCase();
+      if (/TIDAK|ERROR|GAGAL|NOT FOUND|DUPLIKAT|SUDAH TERDAFTAR|SUDAH DILAYANI/.test(joined)) {
+        [...document.querySelectorAll('.alert, .notify')].forEach((el) => el.remove());
+        return 'blocked';
+      }
+
+      const blocking = [...document.querySelectorAll('.modal.in, .modal.show, .bootbox')]
+        .find((m) => /TIDAK TERDAFTAR|TIDAK AKTIF|NON AKTIF|TIDAK DITEMUKAN|TIDAK DIKENAL|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT/i
+          .test((m.innerText || '').toUpperCase()));
+      if (blocking) {
+        blocking.remove();
+        [...document.querySelectorAll('.modal-backdrop')].forEach((b) => b.remove());
+        document.body.classList.remove('modal-open');
+        return 'blocked';
+      }
+
+      const token = document.querySelector('input[name="cf-turnstile-response"]');
+      const hasToken = !!(token && (token.value || '').length > 0);
+      if (!hasToken) {
+        status('Solve the human check…');
+        lastClick = 0;
+      } else if (Date.now() - lastClick > 15000) {
+        status('Searching…');
+        const searchBtn = document.getElementById('btnCariPeserta');
+        if (searchBtn) searchBtn.click();
+        lastClick = Date.now();
+      }
+      await sleep(250);
+    }
+    return 'timeout';
+  }
+
+  // ---- participant verification ----
+  function isParticipantFound(num) {
+    const card = (document.getElementById('lblnokartu') || {}).innerText || '';
+    const name = (document.getElementById('lblnmpst') || {}).innerText || '';
+    const radio = document.querySelector('input[name="kunjSakitF"]');
+    return {
+      ok: !!radio && !radio.disabled &&
+          card.replace(/\\D/g, '') === String(num).replace(/\\D/g, '') &&
+          name.trim().length > 1 && name.trim() !== '-',
+      card: card.trim(), name: name.trim(),
+    };
+  }
+
+  async function verifyParticipant(num) {
+    for (let i = 0; i < 25; i++) {
+      const s = isParticipantFound(num);
+      if (s.ok) return s;
+      await sleep(8);
+    }
+    return isParticipantFound(num);
+  }
+
+  // ---- options (Sehat + Promotif Preventif tkp50 + Poli 021) ----
+  const PROMO_RE = /promotif[\\s&\\/-]*(?:dan\\s*)?preventif|preventif[\\s&\\/-]*(?:dan\\s*)?promotif/i;
+  const escapeCss = (s) => (window.CSS && typeof window.CSS.escape === 'function'
+    ? window.CSS.escape(s)
+    : String(s).replace(/([^\\w-])/g, '\\\\$1'));
+
+  function findPromotifRadio() {
+    for (const r of document.querySelectorAll('input[type="radio"]')) {
+      if (r.disabled) continue;
+      let text = '';
+      if (r.id) {
+        const l = document.querySelector('label[for="' + escapeCss(r.id) + '"]');
+        if (l) text += ' ' + (l.innerText || '');
+      }
+      const row = r.closest('label');
+      if (row) text += ' ' + (row.innerText || '');
+      else if (r.parentElement) text += ' ' + r.parentElement.innerText.slice(0, 200);
+      if (PROMO_RE.test(text) || /promotif|preventif/i.test(r.value || '')) return r;
+    }
+    return null;
+  }
+
+  function forceCheck(r) {
+    if (!r) return false;
+    if (r.disabled) {
+      r.disabled = false;
+      r.removeAttribute('disabled');
+    }
+    r.click();
+    r.dispatchEvent(new Event('change', { bubbles: true }));
+    if (!r.checked) {
+      const row = r.closest('label') ||
+        (r.id ? document.querySelector('label[for="' + escapeCss(r.id) + '"]') : null);
+      if (row) row.click();
+    }
+    return !!r.checked;
+  }
+
+  async function fastOptions() {
+    const out = { sehat: false, promotif: false };
+
+    const sehatDl = Date.now() + 3000;
+    while (Date.now() < sehatDl) {
+      const s = document.querySelector('input[name="kunjSakitF"][value="false"]');
+      if (s && !s.disabled) {
+        if (!s.checked) s.click();
+        s.dispatchEvent(new Event('change', { bubbles: true }));
+        out.sehat = !!s.checked;
+        if (out.sehat) break;
+      }
+      await sleep(50);
+    }
+
+    const promoDl = Date.now() + 4000;
+    while (Date.now() < promoDl) {
+      if (forceCheck(document.getElementById('tkp50') || findPromotifRadio())) {
+        out.promotif = true;
+        break;
+      }
+      await sleep(50);
+    }
+
+    await sleep(150); // let the page's own scripts settle, then re-verify
+    const sFinal = document.querySelector('input[name="kunjSakitF"][value="false"]');
+    if (sFinal && !sFinal.disabled && !sFinal.checked) forceCheck(sFinal);
+    const pFinal = document.getElementById('tkp50');
+    if (pFinal && !pFinal.checked) forceCheck(pFinal);
+
+    const sel = document.getElementById('poli');
+    for (let i = 0; i < 40; i++) {
+      if (sel && !sel.disabled && sel.querySelector("option[value='021']")) {
+        sel.value = '021';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        await sleep(10);
+        if (sel.value === '021') return out;
+      }
+      await sleep(50);
+    }
+    return out;
+  }
+
+  // ---- post-save modals ----
+  async function handleNikModal() {
+    for (let i = 0; i < 25; i++) {
+      const modal = document.getElementById('updateNIK_modal');
+      const btn = document.getElementById('batalNIKSubmit_btn');
+      if (modal && btn && modal.classList.contains('in')) {
+        btn.click();
+        return true;
+      }
+      await sleep(8);
+    }
+    return false;
+  }
+
+  async function handleAntreanConfirm() {
+    for (let i = 0; i < 200; i++) {
+      const box = [...document.querySelectorAll('.bootbox')]
+        .find((m) => /antrean online/i.test(m.innerText || ''));
+      if (box) {
+        const confirmBtn = box.querySelector('.btn-warning');
+        if (confirmBtn) confirmBtn.click();
+        return true;
+      }
+      await sleep(8);
+    }
+    return false;
+  }
+
+  function clean() {
+    const els = [...document.querySelectorAll('.modal.in, .modal.show, .bootbox, .modal-backdrop')];
+    let hit = false;
+    els.forEach((el) => { el.remove(); hit = true; });
+    if (hit) document.body.classList.remove('modal-open');
+    return hit;
+  }
+
+  // ---- success waiter ----
+  async function waitSuccess() {
+    for (let i = 0; i < 500; i++) {
+      const texts = visibleAlerts();
+      if (texts.length) return /Berhasil/i.test(texts.join(' | '));
+      const antrean = [...document.querySelectorAll('.bootbox')]
+        .find((m) => /antrean online/i.test(m.innerText || ''));
+      if (antrean) {
+        const confirmBtn = antrean.querySelector('.btn-warning');
+        if (confirmBtn) confirmBtn.click();
+        await sleep(50);
+        continue;
+      }
+      const validation = [...document.querySelectorAll(
+        '#insertPendaftaran div.error, #insertPendaftaran label.error, #insertPendaftaran span.error'
+      )].map((el) => (el.innerText || '').trim()).filter(Boolean);
+      if (validation.length) return false;
+      clean();
+      await sleep(8);
+    }
+    return false;
+  }
+
+  // ---- main loop ----
+  async function run() {
+    if (running) return;
+    running = true;
+    try {
+      clean();
+
+      while (running) {
+        let delay = 200;
+        try {
+          if (abortReason === 'paused') {
+            abortReason = null;
+            status('PAUSED');
+            return;
+          }
+          if (abortReason === 'skipped') abortReason = null;
+
+          const db = await getState();
+          const tanggal = db.tanggal || [];
+          const dateGoals = db.dateGoals || {};
+          const initialGoals = db.initialGoals || {};
+          delay = Number.isFinite(+db.delayMs) && +db.delayMs > 0 ? +db.delayMs : 200;
+
+          if (abortReason === 'paused') {
+            abortReason = null;
+            status('PAUSED');
+            return;
+          }
+          if (!tanggal.length) {
+            abortReason = null;
+            if (db.paused === false) await set('paused', 'true');
+            status('ALL DONE');
+            return;
+          }
+          if (db.paused !== false) {
+            abortReason = null;
+            status('PAUSED');
+            return;
+          }
+
+          const date = tanggal[0];
+          const remaining = dateGoals[date] || 0;
+          if (remaining <= 0) {
+            tanggal.shift();
+            delete dateGoals[date];
+            delete initialGoals[date];
+            await set('tanggal', JSON.stringify(tanggal));
+            await saveMap('dateGoals', dateGoals);
+            await saveMap('initialGoals', initialGoals);
+            continue;
+          }
+          if (!initialGoals[date] || initialGoals[date] < remaining) {
+            initialGoals[date] = remaining;
+            await saveMap('initialGoals', initialGoals);
+          }
+
+          if (!document.getElementById('txtnokartu') || !document.getElementById('btnCariPeserta')) {
+            status('Open Pendaftaran page…');
+            await sleep(500);
+            continue;
+          }
+
+          status('Fetching…');
+          const num = pendingNumber || (await getNum());
+          pendingNumber = num;
+          status('Running ' + num);
+
+          setField('txttanggal', formatTanggal(date));
+          setField('txtnokartu', num);
+          const searchBtn = document.getElementById('btnCariPeserta');
+          if (searchBtn) searchBtn.click();
+
+          const searchResult = await waitSearch();
+          if (searchResult === 'paused') {
+            abortReason = null;
+            status('PAUSED');
+            return;
+          }
+          if (searchResult === 'skipped') {
+            abortReason = null;
+            continue;
+          }
+          if (searchResult === 'blocked') {
+            // Re-read fresh state so concurrent UI edits (e.g. Clear skipped) aren't clobbered.
+            const latest = await getState();
+            const latestSkipped = latest.skipped || [];
+            if (latestSkipped.indexOf(num) === -1) {
+              await set('skipped', JSON.stringify([...latestSkipped, num]));
+            }
+            pendingNumber = null;
+            status('Skipped blocked ' + num);
+            await sleep(delay);
+            continue;
+          }
+          if (searchResult !== 'ok') throw new Error('Search did not complete: ' + searchResult);
+
+          const found = await verifyParticipant(num);
+          if (!found.ok) throw new Error('Participant not confirmed after search');
+          status('Found ✓');
+
+          clean();
+          const opts = await fastOptions();
+          if (!opts.promotif) throw new Error('Promotif Preventif not selected');
+          status('Options ✓');
+
+          [...document.querySelectorAll('.alert, .notify')].forEach((el) => el.remove());
+          const btn = document.getElementById('btnSimpanPendaftaran');
+          if (!btn || btn.disabled) throw new Error('Simpan button unavailable');
+          btn.click();
+          await handleNikModal();
+          await handleAntreanConfirm();
+
+          if (!(await waitSuccess())) throw new Error('No Success Alert Found');
+
+          // Re-read fresh state so dates added/removed while running aren't wiped.
+          const latest = await getState();
+          const latestTanggal = latest.tanggal || [];
+          const latestGoals = latest.dateGoals || {};
+          if (latestTanggal.indexOf(date) !== -1) {
+            const currentRemaining = Number.isFinite(+latestGoals[date]) ? +latestGoals[date] : remaining;
+            latestGoals[date] = Math.max(0, currentRemaining - 1);
+            await saveMap('dateGoals', latestGoals);
+          }
+          pendingNumber = null;
+          status('Saved!');
+          await sleep(delay);
+        } catch (e) {
+          if (abortReason === 'paused') {
+            abortReason = null;
+            status('PAUSED');
+            return;
+          }
+          console.error('Bot Error:', e);
+          log('Engine error: ' + ((e && e.message) || String(e)));
+          status('Failed > Retry');
+          clean();
+          await sleep(delay);
+        }
+      }
+    } finally {
+      running = false;
+    }
+  }
+
+  window.PCareCore = {
+    start: () => {
+      abortReason = null;
+      lastStatus = null;
+      set('paused', 'false')
+        .then(() => { if (abortReason !== 'paused') run(); })
+        .catch((e) => console.error('Start failed:', e));
+    },
+    pause: () => {
+      abortReason = 'paused';
+      lastStatus = null;
+      set('paused', 'true').catch((e) => console.error('Pause failed:', e));
+      status('PAUSED');
+    },
+    __announce: () => { signalReady(); },
+    skip: async (alreadyRemoved) => {
+      try {
+        lastStatus = null;
+        if (!alreadyRemoved) {
+          const db = await getState();
+          const dates = db.tanggal || [];
+          if (!dates.length) return;
+          const removed = dates.shift();
+          await set('tanggal', JSON.stringify(dates));
+          const goals = db.dateGoals || {};
+          const initials = db.initialGoals || {};
+          delete goals[removed];
+          delete initials[removed];
+          await saveMap('dateGoals', goals);
+          await saveMap('initialGoals', initials);
+          await set('paused', dates.length === 0 ? 'true' : 'false');
+        }
+        if (running) {
+          abortReason = 'skipped';
+        } else {
+          abortReason = null;
+          run();
+        }
+      } catch (e) {
+        console.error('Skip failed:', e);
+      }
+    },
+  };
+
+  signalReady();
+  if (document.readyState === 'loading') {
+    const announceWhenReady = () => signalReady();
+    document.addEventListener('DOMContentLoaded', announceWhenReady);
+    window.addEventListener('load', announceWhenReady);
+  }
+})();`;
+
+export const ENGINE_INJECTION = `${ENGINE_SOURCE}\ntrue;`;

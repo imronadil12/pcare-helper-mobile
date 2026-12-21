@@ -1,0 +1,1044 @@
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  ActivityIndicator,
+  Alert,
+  BackHandler,
+  Keyboard,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  useWindowDimensions,
+  View,
+} from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import {
+  WebView,
+  WebViewMessageEvent,
+} from 'react-native-webview';
+import type {
+  ShouldStartLoadRequest,
+  WebViewErrorEvent,
+  WebViewNavigationEvent,
+} from 'react-native-webview/lib/WebViewTypes';
+
+import { fetchNextNumber } from './api';
+import {
+  createAutoLoginInjection,
+  isPcareAppUrl,
+  isPcareLoginUrl,
+  STOP_AUTO_LOGIN_INJECTION,
+} from './autoLogin';
+import { LoginSettingsModal } from './components/LoginSettingsModal';
+import { QueuePanel } from './components/QueuePanel';
+import { SketchButton } from './components/SketchButton';
+import { StatusChip } from './components/StatusChip';
+import { credentialStore } from './credentials';
+import {
+  DESKTOP_USER_AGENT,
+  ENGINE_INJECTION,
+  isPcareUrl,
+  PCARE_URL,
+} from './engine';
+import { store } from './store';
+import { colors, fonts, heroCard, radii, spacing } from './theme';
+import { EngineMessage } from './types';
+import { formatDisplayDate } from './utils/date';
+import { normalizeUrl } from './utils/url';
+
+/**
+ * Hosts the PCARE WebView full-time so the injected engine keeps running even
+ * while the queue panel is open. The WebView is always mounted; the panel is
+ * collapsed whenever the loop starts or a date is skipped so the user can see
+ * (and solve) Cloudflare Turnstile challenges.
+ */
+export function PcareScreen() {
+  const insets = useSafeAreaInsets();
+  const { width, height } = useWindowDimensions();
+  const isTabletLandscape = Math.min(width, height) >= 600 && width > height;
+  const isPhoneLandscape = width > height && !isTabletLandscape;
+  const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const credentials = useSyncExternalStore(
+    credentialStore.subscribe,
+    credentialStore.getSnapshot,
+  );
+
+  // react-native-webview@14 defaults P = undefined, which collapses WebViewProps & P to never.
+  const webViewRef = useRef<WebView<unknown>>(null);
+  const canGoBackRef = useRef(false);
+  const currentUrlRef = useRef(PCARE_URL);
+  const seenMessagesRef = useRef<Set<string>>(new Set());
+  const engineReadyRef = useRef(false);
+  const loginScriptReadyRef = useRef(false);
+  const injectTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+  const resumeDesktopAfterLoginRef = useRef(false);
+  const [engineReady, setEngineReady] = useState(false);
+  const [pageUrl, setPageUrl] = useState('');
+  const [statusText, setStatusText] = useState('PAUSED');
+  const [expanded, setExpanded] = useState(false);
+  const [loadError, setLoadError] = useState(false);
+  const [canGoBack, setCanGoBack] = useState(false);
+  const [loadProgress, setLoadProgress] = useState(0);
+  const [showAddressBar, setShowAddressBar] = useState(false);
+  const [showLoginSettings, setShowLoginSettings] = useState(false);
+  const [webViewKey, setWebViewKey] = useState(0);
+  const [startUrl, setStartUrl] = useState(PCARE_URL);
+  const [siteMode, setSiteMode] = useState<'phone' | 'desktop'>('phone');
+  const [addressText, setAddressText] = useState(PCARE_URL);
+  const addressFocusedRef = useRef(false);
+
+  const inject = useCallback((javascript: string) => {
+    webViewRef.current?.injectJavaScript(javascript);
+  }, []);
+
+  const clearInjectTimers = useCallback(() => {
+    injectTimersRef.current.forEach(clearTimeout);
+    injectTimersRef.current = [];
+  }, []);
+
+  const markEngineNotReady = useCallback(() => {
+    engineReadyRef.current = false;
+    setEngineReady(false);
+    clearInjectTimers();
+  }, [clearInjectTimers]);
+
+  useEffect(() => clearInjectTimers, [clearInjectTimers]);
+
+  const injectAutoLogin = useCallback((): boolean => {
+    const saved = credentialStore.getSnapshot();
+    if (!saved.loaded || !saved.username || !saved.password) {
+      inject(STOP_AUTO_LOGIN_INJECTION);
+      return false;
+    }
+    inject(createAutoLoginInjection(saved));
+    return true;
+  }, [inject]);
+
+  /**
+   * Inject the engine, then re-announce a few times. onLoadEnd can race
+   * client-side navigation, and the engineReady message can be lost in that
+   * window, so the retries ask any already-injected engine to identify itself.
+   */
+  const injectEngine = useCallback(() => {
+    clearInjectTimers();
+    inject(ENGINE_INJECTION);
+    injectTimersRef.current = [350, 900, 2000].map((delay) =>
+      setTimeout(() => {
+        if (engineReadyRef.current) return;
+        inject(
+          'window.PCareCore && window.PCareCore.__announce && window.PCareCore.__announce(); true;',
+        );
+      }, delay),
+    );
+  }, [clearInjectTimers, inject]);
+
+  const resolve = useCallback(
+    (id: number, result: unknown) => {
+      // The payload is double-stringified so it lands in the page as a valid
+      // JSON string literal regardless of quotes/backslashes inside.
+      const expression =
+        `window.__pcareResolve && window.__pcareResolve(${id}, ${JSON.stringify(JSON.stringify(result))}); true;`;
+      inject(expression);
+    },
+    [inject],
+  );
+
+  const processEngineMessage = useCallback(
+    (message: EngineMessage) => {
+      // Both channels deliver every message; drop duplicates by context + sequence.
+      if (message.seq != null) {
+        const key = `${message.ctx ?? ''}:${message.seq}`;
+        const seen = seenMessagesRef.current;
+        if (seen.has(key)) return;
+        seen.add(key);
+        if (seen.size > 200) {
+          const oldest = seen.values().next().value;
+          if (oldest !== undefined) seen.delete(oldest);
+        }
+      }
+      if (message.type !== 'status' && message.type !== 'loginStatus') {
+        console.log('[bridge]', message.type);
+      }
+
+      switch (message.type) {
+        case 'getState':
+          resolve(message.id, store.get());
+          break;
+        case 'setState':
+          store
+            .set(message.key, message.value)
+            .then(() => resolve(message.id, { ok: true }))
+            .catch((error) => {
+              console.warn('[bridge] setState failed', error);
+              resolve(message.id, { ok: false });
+            });
+          break;
+        case 'fetchNumber':
+          fetchNextNumber()
+            .then((numbers) => resolve(message.id, { ok: true, numbers }))
+            .catch((error) =>
+              resolve(message.id, {
+                ok: false,
+                error: error instanceof Error ? error.message : String(error),
+              }),
+            );
+          break;
+        case 'status':
+          setStatusText(message.text);
+          break;
+        case 'loginStatus':
+          loginScriptReadyRef.current = true;
+          setStatusText(message.text);
+          break;
+        case 'engineReady': {
+          const wasReady = engineReadyRef.current;
+          engineReadyRef.current = true;
+          setEngineReady(true);
+          clearInjectTimers();
+          if (wasReady) break;
+          if (!store.get().paused) {
+            setStatusText('Starting…');
+            inject('window.PCareCore && window.PCareCore.start(); true;');
+          } else {
+            setStatusText('PAUSED');
+          }
+          break;
+        }
+        case 'log':
+          console.log('[engine]', message.text);
+          break;
+        default:
+          break;
+      }
+    },
+    [clearInjectTimers, inject, resolve],
+  );
+
+  const handleMessage = useCallback(
+    (event: WebViewMessageEvent) => {
+      try {
+        processEngineMessage(JSON.parse(event.nativeEvent.data) as EngineMessage);
+      } catch {
+        return;
+      }
+    },
+    [processEngineMessage],
+  );
+
+  // Login gets its own narrowly-scoped script; the registration pages get the
+  // automation engine. Both pages can keep requests hanging, which delays
+  // onLoadEnd indefinitely, so keep probing while their script is not ready.
+  useEffect(() => {
+    if (!isPcareUrl(pageUrl)) return undefined;
+
+    if (isPcareLoginUrl(pageUrl)) {
+      if (engineReady) markEngineNotReady();
+      if (!credentials.loaded) {
+        setStatusText('Loading secure login…');
+        return undefined;
+      }
+      if (credentials.error) {
+        inject(STOP_AUTO_LOGIN_INJECTION);
+        setStatusText('Login settings unavailable');
+        return undefined;
+      }
+      if (!credentials.username || !credentials.password) {
+        inject(STOP_AUTO_LOGIN_INJECTION);
+        setStatusText('Login required');
+        return undefined;
+      }
+      if (!state.paused) resumeDesktopAfterLoginRef.current = true;
+      loginScriptReadyRef.current = false;
+      injectAutoLogin();
+      const interval = setInterval(() => {
+        if (loginScriptReadyRef.current) {
+          clearInterval(interval);
+          return;
+        }
+        injectAutoLogin();
+      }, 1500);
+      return () => clearInterval(interval);
+    }
+
+    if (engineReady) return undefined;
+    injectEngine();
+    const interval = setInterval(() => injectEngine(), 1500);
+    return () => clearInterval(interval);
+  }, [
+    credentials.error,
+    credentials.loaded,
+    credentials.password,
+    credentials.revision,
+    credentials.username,
+    engineReady,
+    inject,
+    injectAutoLogin,
+    injectEngine,
+    markEngineNotReady,
+    pageUrl,
+    state.paused,
+  ]);
+
+  // Custom-scheme signals from the page. Returning false cancels the
+  // navigation, so nothing leaves the WebView.
+  const handleShouldStartLoadWithRequest = useCallback(
+    (request: ShouldStartLoadRequest): boolean => {
+      const url = request.url;
+      if (!url.startsWith('pcarehelper://')) return true;
+      if (url.startsWith('pcarehelper://msg/')) {
+        try {
+          const raw = decodeURIComponent(url.slice('pcarehelper://msg/'.length));
+          processEngineMessage(JSON.parse(raw) as EngineMessage);
+        } catch (error) {
+          console.warn('[signal] invalid message', error);
+        }
+        return false;
+      }
+      console.log('[signal]', url);
+      return false;
+    },
+    [processEngineMessage],
+  );
+
+  const handleLoadEnd = useCallback(
+    async (event: WebViewNavigationEvent | WebViewErrorEvent) => {
+      if ('code' in event.nativeEvent) return;
+      const url = event.nativeEvent.url ?? '';
+      if (!isPcareUrl(url)) {
+        markEngineNotReady();
+        return;
+      }
+      if (isPcareLoginUrl(url)) {
+        markEngineNotReady();
+        await credentialStore.ready;
+        if (!loginScriptReadyRef.current) injectAutoLogin();
+        return;
+      }
+      await store.ready;
+      if (!engineReadyRef.current) injectEngine();
+    },
+    [injectAutoLogin, injectEngine, markEngineNotReady],
+  );
+
+  const handleStart = useCallback(() => {
+    void store.set('paused', 'false');
+    setExpanded(false);
+    if (isPcareLoginUrl(pageUrl)) {
+      resumeDesktopAfterLoginRef.current = true;
+      setStatusText(
+        injectAutoLogin() ? 'Preparing secure sign in…' : 'Login required',
+      );
+      return;
+    }
+    if (engineReady) {
+      setStatusText('Starting…');
+      inject('window.PCareCore && window.PCareCore.start(); true;');
+    } else {
+      setStatusText('Waiting for PCARE page…');
+      // The engine may already be present but its ready message raced the
+      // navigation — ask it to announce itself now.
+      inject(
+        'window.PCareCore && window.PCareCore.__announce && window.PCareCore.__announce(); true;',
+      );
+    }
+  }, [engineReady, inject, injectAutoLogin, pageUrl]);
+
+  const handlePause = useCallback(() => {
+    void store.set('paused', 'true');
+    setStatusText('PAUSED');
+    if (isPcareLoginUrl(pageUrl)) {
+      resumeDesktopAfterLoginRef.current = false;
+    }
+    if (engineReady) {
+      inject('window.PCareCore && window.PCareCore.pause(); true;');
+    }
+  }, [engineReady, inject, pageUrl]);
+
+  const handleSkip = useCallback(() => {
+    const first = state.tanggal[0];
+    if (!first) return;
+    const performSkip = () => {
+      setExpanded(false);
+      if (!store.skipDate(first)) return;
+      const empty = store.get().tanggal.length === 0;
+      if (empty) setStatusText('ALL DONE');
+      else if (!engineReadyRef.current) setStatusText('Skipped');
+      if (engineReadyRef.current) {
+        inject('window.PCareCore && window.PCareCore.skip(true); true;');
+      }
+    };
+    const message = `${formatDisplayDate(first)} will be removed from the queue and running will resume.`;
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && window.confirm(`Skip first date?\n\n${message}`)) {
+        performSkip();
+      }
+      return;
+    }
+    Alert.alert(
+      'Skip first date?',
+      message,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Skip', style: 'destructive', onPress: performSkip },
+      ],
+    );
+  }, [inject, state.tanggal]);
+
+  // Cloudflare Turnstile rejects the login when the WebView claims to be a
+  // desktop browser (the spoofed user-agent conflicts with the real WebView
+  // fingerprint). Default to the honest phone user-agent, and let the user
+  // switch to the desktop site once logged in for the automation stage. The
+  // session cookie survives the remount because it lives in the shared
+  // WebView cookie jar.
+  const handleToggleSite = useCallback(() => {
+    resumeDesktopAfterLoginRef.current = false;
+    loginScriptReadyRef.current = false;
+    markEngineNotReady();
+    setLoadError(false);
+    setStartUrl(currentUrlRef.current || PCARE_URL);
+    setSiteMode((mode) => (mode === 'phone' ? 'desktop' : 'phone'));
+  }, [markEngineNotReady]);
+
+  const handleGo = useCallback(() => {
+    const url = normalizeUrl(addressText);
+    if (!url) {
+      setStatusText('Bad URL');
+      return;
+    }
+    Keyboard.dismiss();
+    resumeDesktopAfterLoginRef.current = false;
+    const hadError = loadError;
+    setLoadError(false);
+    loginScriptReadyRef.current = false;
+    markEngineNotReady();
+    const sameCurrent = url === currentUrlRef.current;
+    currentUrlRef.current = url;
+    if (sameCurrent && !hadError) {
+      webViewRef.current?.reload();
+    } else if (url === startUrl) {
+      setWebViewKey((key) => key + 1);
+    } else {
+      setStartUrl(url);
+    }
+  }, [addressText, loadError, markEngineNotReady, startUrl]);
+
+  const handleReload = useCallback(() => {
+    setLoadError(false);
+    loginScriptReadyRef.current = false;
+    markEngineNotReady();
+    if (loadError) {
+      setStartUrl(currentUrlRef.current || PCARE_URL);
+      setWebViewKey((key) => key + 1);
+    } else {
+      webViewRef.current?.reload();
+    }
+  }, [loadError, markEngineNotReady]);
+
+  const handleBack = useCallback(() => {
+    if (!canGoBackRef.current) return;
+    setLoadError(false);
+    webViewRef.current?.goBack();
+  }, []);
+
+  // Keep the address bar in sync with navigation unless the user is typing.
+  useEffect(() => {
+    if (!addressFocusedRef.current && pageUrl) setAddressText(pageUrl);
+  }, [pageUrl]);
+
+  // Keep the screen awake while the loop is running. Expo Go cannot run a
+  // true foreground service, so this is the practical equivalent in dev.
+  const running = !state.paused;
+  useEffect(() => {
+    if (!running) return undefined;
+    activateKeepAwakeAsync('pcare-helper').catch(() => undefined);
+    return () => {
+      deactivateKeepAwake('pcare-helper').catch(() => undefined);
+    };
+  }, [running]);
+
+  // Android hardware back navigates the WebView history first.
+  useEffect(() => {
+    if (Platform.OS === 'web') return undefined;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (canGoBackRef.current) {
+        webViewRef.current?.goBack();
+        return true;
+      }
+      return false;
+    });
+    return () => subscription.remove();
+  }, []);
+
+  const addressBarVisible = showAddressBar || loadError;
+  const hasSavedLogin = Boolean(credentials.username && credentials.password);
+
+  return (
+    <View
+      style={[
+        styles.container,
+        {
+          paddingTop: insets.top + (isPhoneLandscape ? spacing.xs : spacing.sm),
+          paddingBottom: insets.bottom,
+          paddingLeft: insets.left,
+          paddingRight: insets.right,
+        },
+      ]}
+    >
+      <View
+        style={[
+          styles.header,
+          isPhoneLandscape && styles.headerCompact,
+        ]}
+      >
+        {!isPhoneLandscape ? (
+          <View style={styles.titleRow}>
+            <Text style={styles.title}>PCARE Helper</Text>
+            <StatusChip status={statusText} />
+          </View>
+        ) : null}
+
+        <View style={styles.commandRow}>
+          {isPhoneLandscape ? <StatusChip status={statusText} /> : null}
+          <SketchButton
+            label={state.paused ? '▶ Start' : '❚❚ Pause'}
+            variant={state.paused ? 'primary' : 'pause'}
+            small={isPhoneLandscape}
+            accessibilityLabel={state.paused ? 'Start automation' : 'Pause automation'}
+            onPress={state.paused ? handleStart : handlePause}
+            style={styles.primaryAction}
+          />
+          <View style={styles.utilityTray}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Skip active date"
+              accessibilityState={{ disabled: state.tanggal.length === 0 }}
+              disabled={state.tanggal.length === 0}
+              hitSlop={4}
+              onPress={handleSkip}
+              style={({ pressed }) => [
+                styles.utilityItem,
+                state.tanggal.length === 0 && styles.utilityDisabled,
+                pressed && state.tanggal.length > 0 && styles.utilityPressed,
+              ]}
+            >
+              <Text style={styles.utilityLabel} numberOfLines={1}>
+                Skip
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Site mode: ${siteMode}`}
+              accessibilityHint={`Switches browser to ${siteMode === 'phone' ? 'desktop' : 'phone'} mode`}
+              accessibilityState={{ selected: siteMode === 'desktop' }}
+              hitSlop={4}
+              onPress={handleToggleSite}
+              style={({ pressed }) => [
+                styles.utilityItem,
+                siteMode === 'desktop' && styles.utilityItemActive,
+                pressed && styles.utilityPressed,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.utilityLabel,
+                  siteMode === 'desktop' && styles.utilityLabelActive,
+                ]}
+                numberOfLines={1}
+              >
+                {siteMode === 'phone' ? 'Phone' : 'Desk'}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Automatic login settings"
+              accessibilityHint="Manage saved PCARE accounts for automatic sign-in"
+              accessibilityState={{ expanded: showLoginSettings }}
+              hitSlop={4}
+              onPress={() => setShowLoginSettings(true)}
+              style={({ pressed }) => [
+                styles.utilityItem,
+                showLoginSettings && styles.utilityItemActive,
+                pressed && styles.utilityPressed,
+              ]}
+            >
+              <View style={styles.utilityLabelRow}>
+                {hasSavedLogin ? (
+                  <View
+                    style={[
+                      styles.loginDot,
+                      showLoginSettings && styles.loginDotOnInk,
+                    ]}
+                    accessibilityElementsHidden
+                  />
+                ) : null}
+                <Text
+                  style={[
+                    styles.utilityLabel,
+                    showLoginSettings && styles.utilityLabelActive,
+                  ]}
+                  numberOfLines={1}
+                >
+                  Login
+                </Text>
+              </View>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Address bar"
+              accessibilityState={{ expanded: addressBarVisible }}
+              accessibilityHint="Shows or hides page address, back, and reload controls"
+              hitSlop={4}
+              onPress={() => setShowAddressBar((value) => !value)}
+              style={({ pressed }) => [
+                styles.utilityItem,
+                addressBarVisible && styles.utilityItemActive,
+                pressed && styles.utilityPressed,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.utilityLabel,
+                  addressBarVisible && styles.utilityLabelActive,
+                ]}
+                numberOfLines={1}
+              >
+                URL
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </View>
+
+      <View style={[styles.body, isTabletLandscape && styles.bodyWide]}>
+        <View style={styles.webArea}>
+          {addressBarVisible ? (
+            <View style={styles.addressRow}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Back"
+                accessibilityState={{ disabled: !canGoBack }}
+                disabled={!canGoBack}
+                hitSlop={4}
+                onPress={handleBack}
+                style={({ pressed }) => [
+                  styles.navButton,
+                  !canGoBack && styles.navButtonDisabled,
+                  pressed && canGoBack && styles.utilityPressed,
+                ]}
+              >
+                <Text style={styles.navButtonText}>‹</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Reload page"
+                hitSlop={4}
+                onPress={handleReload}
+                style={({ pressed }) => [
+                  styles.navButton,
+                  pressed && styles.utilityPressed,
+                ]}
+              >
+                <Text style={styles.navButtonText}>↻</Text>
+              </Pressable>
+              <TextInput
+                accessibilityLabel="Page address"
+                style={styles.addressInput}
+                value={addressText}
+                onChangeText={setAddressText}
+                onSubmitEditing={handleGo}
+                onFocus={() => {
+                  addressFocusedRef.current = true;
+                }}
+                onBlur={() => {
+                  addressFocusedRef.current = false;
+                }}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+                placeholder="https://…"
+                placeholderTextColor={colors.muted}
+                returnKeyType="go"
+                selectTextOnFocus
+              />
+              <SketchButton
+                label="Go"
+                variant="ink"
+                small
+                quiet
+                onPress={handleGo}
+                style={styles.goButton}
+              />
+            </View>
+          ) : null}
+          {loadProgress > 0 && loadProgress < 1 ? (
+            <View style={styles.loadBarTrack} accessibilityElementsHidden>
+              <View
+                style={[
+                  styles.loadBarFill,
+                  { width: `${Math.round(loadProgress * 100)}%` },
+                ]}
+              />
+            </View>
+          ) : null}
+          <View style={styles.webContainer}>
+            {Platform.OS === 'web' ? (
+              <View style={styles.errorOverlay}>
+                <View style={styles.errorCard}>
+                  <Text style={styles.errorTitle}>Web preview only</Text>
+                  <Text style={styles.errorBody}>
+                    The embedded PCARE WebView and automation engine require
+                    Android or iOS. Use this view to inspect the layout and
+                    queue panel.
+                  </Text>
+                </View>
+              </View>
+            ) : (
+              <WebView<unknown>
+              key={`${webViewKey}-${siteMode}`}
+              ref={webViewRef}
+              source={{ uri: startUrl }}
+              userAgent={siteMode === 'desktop' ? DESKTOP_USER_AGENT : undefined}
+              originWhitelist={[
+                'https://*',
+                'http://*',
+                'about:*',
+                'blob:*',
+                'data:*',
+                'pcarehelper://*',
+              ]}
+              javaScriptEnabled
+              domStorageEnabled
+              thirdPartyCookiesEnabled
+              sharedCookiesEnabled
+              setSupportMultipleWindows={false}
+              textZoom={100}
+              onMessage={handleMessage}
+              onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
+              onLoadStart={(event) => {
+                const nextUrl = event.nativeEvent.url;
+                if (!nextUrl || nextUrl.startsWith('pcarehelper://')) return;
+                const prevUrl = currentUrlRef.current;
+                const sameDocHash =
+                  nextUrl !== prevUrl &&
+                  nextUrl.split('#')[0] === prevUrl.split('#')[0];
+                if (!sameDocHash) {
+                  loginScriptReadyRef.current = false;
+                  markEngineNotReady();
+                }
+              }}
+              onLoad={() => {
+                setLoadError(false);
+                setLoadProgress(0);
+              }}
+              onLoadProgress={(event) => setLoadProgress(event.nativeEvent.progress)}
+              onLoadEnd={(event) => {
+                setLoadProgress(0);
+                void handleLoadEnd(event);
+              }}
+              onNavigationStateChange={(event) => {
+                canGoBackRef.current = event.canGoBack;
+                setCanGoBack(event.canGoBack);
+                if (!event.url || event.url.startsWith('pcarehelper://')) return;
+                currentUrlRef.current = event.url;
+                setPageUrl(event.url);
+
+                if (isPcareLoginUrl(event.url)) {
+                  markEngineNotReady();
+                  if (siteMode === 'desktop') {
+                    // Turnstile validates the real mobile WebView fingerprint.
+                    // Switch back to it for sign-in, then restore desktop mode
+                    // after PCARE establishes the new session.
+                    resumeDesktopAfterLoginRef.current = true;
+                    loginScriptReadyRef.current = false;
+                    setStartUrl(event.url);
+                    setSiteMode('phone');
+                  }
+                } else if (
+                  resumeDesktopAfterLoginRef.current &&
+                  siteMode === 'phone' &&
+                  isPcareAppUrl(event.url)
+                ) {
+                  resumeDesktopAfterLoginRef.current = false;
+                  markEngineNotReady();
+                  setStatusText('Returning to desktop…');
+                  setStartUrl(event.url);
+                  setSiteMode('desktop');
+                }
+              }}
+              onError={(event) => {
+                if (event.nativeEvent.url?.startsWith('pcarehelper://')) {
+                  event.preventDefault();
+                  return;
+                }
+                setLoadProgress(0);
+                setLoadError(true);
+              }}
+              startInLoadingState
+              renderLoading={() => (
+                <View style={styles.loading}>
+                  <ActivityIndicator color={colors.tealDeep} size="large" />
+                  <Text style={styles.loadingText}>Loading…</Text>
+                </View>
+              )}
+              style={styles.webview}
+            />
+            )}
+            {loadError ? (
+              <View style={styles.errorOverlay}>
+                <View style={styles.errorCard}>
+                  <Text style={styles.errorTitle}>Could not load the page</Text>
+                  <Text style={styles.errorBody}>
+                    Check the address and your internet connection, then try
+                    again. Your login and queue are kept.
+                  </Text>
+                  <SketchButton
+                    label="Retry"
+                    variant="ink"
+                    onPress={() => {
+                      setLoadError(false);
+                      setStartUrl(currentUrlRef.current || PCARE_URL);
+                      setWebViewKey((key) => key + 1);
+                    }}
+                  />
+                </View>
+              </View>
+            ) : null}
+          </View>
+        </View>
+
+        {isTabletLandscape ? (
+          <View style={styles.sidebar}>
+            <QueuePanel state={state} expanded variant="side" />
+          </View>
+        ) : (
+          <QueuePanel
+            state={state}
+            expanded={expanded}
+            onToggle={() => setExpanded((value) => !value)}
+          />
+        )}
+      </View>
+
+      <LoginSettingsModal
+        visible={showLoginSettings}
+        onClose={() => setShowLoginSettings(false)}
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: colors.paper,
+  },
+  header: {
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.md,
+    gap: spacing.sm,
+  },
+  headerCompact: {
+    paddingHorizontal: spacing.md,
+    paddingBottom: spacing.sm,
+  },
+  body: {
+    flex: 1,
+  },
+  bodyWide: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+  },
+  titleRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  title: {
+    flexShrink: 1,
+    fontFamily: fonts.display,
+    fontSize: 30,
+    color: colors.ink,
+    transform: [{ rotate: '-1deg' }],
+  },
+  commandRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  primaryAction: {
+    flexGrow: 1,
+    minWidth: 112,
+    maxWidth: 320,
+  },
+  utilityTray: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 2,
+    padding: 3,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.paperRecessed,
+  },
+  utilityItem: {
+    minHeight: 42,
+    paddingHorizontal: 10,
+    borderRadius: radii.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  utilityItemActive: {
+    backgroundColor: colors.ink,
+  },
+  utilityDisabled: {
+    opacity: 0.35,
+  },
+  utilityPressed: {
+    opacity: 0.72,
+  },
+  utilityLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  utilityLabel: {
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.ink,
+  },
+  utilityLabelActive: {
+    color: colors.surfacePure,
+  },
+  loginDot: {
+    width: 6,
+    height: 6,
+    borderRadius: radii.pill,
+    backgroundColor: colors.primary,
+  },
+  loginDotOnInk: {
+    backgroundColor: colors.tealSoft,
+  },
+  webArea: {
+    flex: 1,
+    minWidth: 0,
+    borderTopWidth: 2,
+    borderTopColor: colors.ink,
+    backgroundColor: colors.surfacePure,
+  },
+  sidebar: {
+    width: 372,
+    flexShrink: 0,
+  },
+  addressRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.sm,
+    paddingVertical: spacing.sm,
+    backgroundColor: colors.paperRecessed,
+    borderBottomWidth: 1.5,
+    borderBottomColor: colors.ink,
+  },
+  navButton: {
+    minWidth: 44,
+    minHeight: 44,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  navButtonDisabled: {
+    opacity: 0.35,
+  },
+  navButtonText: {
+    fontFamily: fonts.mono,
+    fontSize: 18,
+    color: colors.ink,
+  },
+  addressInput: {
+    flex: 1,
+    minHeight: 44,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.surface,
+    fontFamily: fonts.monoRegular,
+    fontSize: 13,
+    color: colors.ink,
+  },
+  goButton: {
+    paddingHorizontal: spacing.md,
+  },
+  loadBarTrack: {
+    height: 3,
+    backgroundColor: colors.track,
+  },
+  loadBarFill: {
+    height: '100%',
+    backgroundColor: colors.primary,
+  },
+  webContainer: {
+    flex: 1,
+  },
+  webview: {
+    flex: 1,
+    backgroundColor: colors.surfacePure,
+  },
+  loading: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.md,
+    backgroundColor: colors.paper,
+  },
+  loadingText: {
+    fontFamily: fonts.display,
+    fontSize: 22,
+    color: colors.muted,
+  },
+  errorOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: colors.paper,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: spacing.xl,
+  },
+  errorCard: {
+    ...heroCard,
+    width: '100%',
+    maxWidth: 420,
+    padding: spacing.xl,
+    gap: spacing.md,
+    alignItems: 'flex-start',
+  },
+  errorTitle: {
+    fontFamily: fonts.display,
+    fontSize: 26,
+    color: colors.ink,
+    transform: [{ rotate: '-1deg' }],
+  },
+  errorBody: {
+    fontFamily: fonts.sans,
+    fontSize: 14,
+    lineHeight: 21,
+    color: colors.muted,
+  },
+});

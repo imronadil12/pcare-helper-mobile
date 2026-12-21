@@ -1,0 +1,657 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
+
+globalThis.__secureStoreAvailable = true;
+// Seed legacy single-account payload to verify zero-data-loss migration.
+globalThis.__secureStoreData = new Map([
+  [
+    'pcare-helper.credentials.v1',
+    JSON.stringify({ username: 'legacy_user', password: 'legacy_pass' }),
+  ],
+]);
+
+// Allow Node to load extensionless TS imports and stub RN storage modules.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@react-native-async-storage/async-storage') {
+      return {
+        shortCircuit: true,
+        url: 'data:text/javascript,export default { async getItem() { return null; }, async setItem() {} };',
+      };
+    }
+    if (specifier === 'expo-secure-store') {
+      return {
+        shortCircuit: true,
+        url: 'data:text/javascript,' + encodeURIComponent(`
+          export const WHEN_UNLOCKED_THIS_DEVICE_ONLY = 1;
+          export async function isAvailableAsync() { return globalThis.__secureStoreAvailable; }
+          export async function getItemAsync(k) { return globalThis.__secureStoreData.get(k) ?? null; }
+          export async function setItemAsync(k, v) { globalThis.__secureStoreData.set(k, v); }
+          export async function deleteItemAsync(k) { globalThis.__secureStoreData.delete(k); }
+        `),
+      };
+    }
+    try {
+      return nextResolve(specifier, context);
+    } catch (err) {
+      if (specifier.startsWith('.') && context.parentURL) {
+        const candidate = new URL(`${specifier}.ts`, context.parentURL);
+        if (existsSync(fileURLToPath(candidate))) {
+          return { shortCircuit: true, url: pathToFileURL(fileURLToPath(candidate)).href };
+        }
+      }
+      throw err;
+    }
+  },
+});
+
+const { createAutoLoginInjection, isPcareAppUrl, isPcareLoginUrl } = await import(
+  '../src/autoLogin.ts'
+);
+const { credentialStore } = await import('../src/credentials.ts');
+const { ENGINE_INJECTION } = await import('../src/engine.ts');
+const { formatDelaySeconds, parseDelaySecondsToMs, store } = await import(
+  '../src/store.ts'
+);
+const { buildMonthGrid, expandDateRange, selectCalendarDate } = await import(
+  '../src/utils/date.ts'
+);
+const { normalizeUrl } = await import('../src/utils/url.ts');
+
+// ---- 1. URL normalization & PCARE URL guards ----
+assert.equal(normalizeUrl(''), null);
+assert.equal(normalizeUrl('   '), null);
+assert.equal(normalizeUrl('https://'), null);
+assert.equal(normalizeUrl('hello world'), null);
+assert.equal(normalizeUrl('javascript:alert(1)'), null);
+assert.equal(normalizeUrl('ftp://example.com'), null);
+assert.equal(
+  normalizeUrl('pcarejkn.bpjs-kesehatan.go.id/eclaim/Login'),
+  'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Login',
+);
+assert.equal(
+  normalizeUrl('https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Home'),
+  'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Home',
+);
+
+assert.equal(isPcareLoginUrl('https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Login'), true);
+assert.equal(isPcareAppUrl('https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Login'), false);
+assert.equal(isPcareAppUrl('https://sso.bpjs-kesehatan.go.id/auth'), false);
+assert.equal(isPcareAppUrl('https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Home'), true);
+
+// ---- 2. Store removeDate(date) & skipDate(expectedFirst) ----
+await store.ready;
+assert.equal(store.addDate('2026-08-16', 2), null);
+assert.equal(store.addDate('2026-08-17', 3), null);
+assert.equal(store.addDate('2026-08-18', 4), null);
+// Stale skip for a date that isn't first must be ignored
+assert.equal(store.skipDate('2026-08-17'), false);
+assert.deepEqual(store.get().tanggal, ['2026-08-16', '2026-08-17', '2026-08-18']);
+// Remove by date key (not shifting index)
+store.removeDate('2026-08-17');
+assert.deepEqual(store.get().tanggal, ['2026-08-16', '2026-08-18']);
+assert.equal(store.get().dateGoals['2026-08-17'], undefined);
+// Skip first with more remaining -> paused becomes false
+assert.equal(store.skipDate('2026-08-16'), true);
+assert.deepEqual(store.get().tanggal, ['2026-08-18']);
+assert.equal(store.get().paused, false);
+// Skip last remaining date -> paused becomes true (not stuck on Pause)
+assert.equal(store.skipDate('2026-08-18'), true);
+assert.deepEqual(store.get().tanggal, []);
+assert.equal(store.get().paused, true);
+
+// Calendar month grid (leap Feb 2028 starts Tue = index 2, 29 days, padded to 35 cells)
+const feb2028 = buildMonthGrid(2028, 1);
+assert.equal(feb2028.length, 35);
+assert.equal(feb2028[0], null);
+assert.equal(feb2028[1], null);
+assert.equal(feb2028[2], '2028-02-01');
+assert.equal(feb2028[30], '2028-02-29');
+assert.equal(feb2028[31], null);
+
+// Calendar range tap reducer: first tap, forward second tap, backward swap, reset on 3rd tap
+assert.deepEqual(selectCalendarDate(null, null, '2026-08-20'), {
+  start: '2026-08-20',
+  end: null,
+});
+assert.deepEqual(selectCalendarDate('2026-08-20', null, '2026-08-24'), {
+  start: '2026-08-20',
+  end: '2026-08-24',
+});
+assert.deepEqual(selectCalendarDate('2026-08-20', null, '2026-08-18'), {
+  start: '2026-08-18',
+  end: '2026-08-20',
+});
+assert.deepEqual(selectCalendarDate('2026-08-20', '2026-08-24', '2026-08-28'), {
+  start: '2026-08-28',
+  end: null,
+});
+
+// Date range expansion (inclusive, leap-year boundary, reversed & max cap)
+assert.deepEqual(expandDateRange('2028-02-28', '2028-03-01'), [
+  '2028-02-28',
+  '2028-02-29',
+  '2028-03-01',
+]);
+assert.deepEqual(expandDateRange('2026-08-20', '2026-08-20'), ['2026-08-20']);
+assert.equal(expandDateRange('2026-08-22', '2026-08-20'), null);
+assert.equal(expandDateRange('2026-01-01', '2026-06-01'), null);
+
+// Atomic store.addDateRange: fresh range, partial overlap, full overlap
+const r1 = store.addDateRange('2026-08-20', '2026-08-22', 1000);
+assert.deepEqual(r1, { added: 3, skipped: 0, error: null });
+assert.deepEqual(store.get().tanggal, ['2026-08-20', '2026-08-21', '2026-08-22']);
+assert.equal(store.get().dateGoals['2026-08-21'], 1000);
+const r2 = store.addDateRange('2026-08-21', '2026-08-23', 500);
+assert.deepEqual(r2, { added: 1, skipped: 2, error: null });
+assert.deepEqual(store.get().tanggal, [
+  '2026-08-20',
+  '2026-08-21',
+  '2026-08-22',
+  '2026-08-23',
+]);
+assert.equal(store.get().dateGoals['2026-08-21'], 1000);
+assert.equal(store.get().dateGoals['2026-08-23'], 500);
+const r3 = store.addDateRange('2026-08-20', '2026-08-22', 1000);
+assert.ok(r3.error && r3.added === 0 && r3.skipped === 3);
+// Clean up queue for subsequent checks
+['2026-08-20', '2026-08-21', '2026-08-22', '2026-08-23'].forEach((d) =>
+  store.removeDate(d),
+);
+
+// Default delay is 3 s (3000 ms)
+assert.equal(store.get().delayMs, 3000);
+assert.equal(formatDelaySeconds(store.get().delayMs), '3');
+
+// Delay seconds <-> ms formatting & parsing (both `.` and `,` locales)
+assert.equal(formatDelaySeconds(300), '0.3');
+assert.equal(formatDelaySeconds(1000), '1');
+assert.equal(formatDelaySeconds(1500), '1.5');
+assert.equal(parseDelaySecondsToMs('0.3'), 300);
+assert.equal(parseDelaySecondsToMs('1,5'), 1500);
+assert.equal(parseDelaySecondsToMs('2'), 2000);
+assert.ok(Number.isNaN(parseDelaySecondsToMs('')));
+assert.ok(Number.isNaN(parseDelaySecondsToMs('.')));
+store.setDelay(parseDelaySecondsToMs('0.1'));
+assert.equal(store.get().delayMs, 200);
+store.setDelay(parseDelaySecondsToMs('1,5'));
+assert.equal(store.get().delayMs, 1500);
+
+// ---- 2b. Credential library: migration, add, dedup, select, edit, remove ----
+await credentialStore.ready;
+{
+  const initial = credentialStore.getSnapshot();
+  assert.equal(initial.accounts.length, 1);
+  assert.equal(initial.username, 'legacy_user');
+  assert.equal(initial.password, 'legacy_pass');
+  assert.equal(initial.activeId, 'legacy');
+
+  // Add second account -> becomes active and bumps revision
+  const prevRev = initial.revision;
+  const klinik = await credentialStore.save({
+    label: 'Klinik Utama',
+    username: 'dr_siti',
+    password: 'pw2',
+  });
+  let snap = credentialStore.getSnapshot();
+  assert.equal(snap.accounts.length, 2);
+  assert.equal(snap.activeId, klinik.id);
+  assert.equal(snap.username, 'dr_siti');
+  assert.equal(snap.password, 'pw2');
+  assert.ok(snap.revision > prevRev);
+
+  // Duplicate username rejected when adding new
+  await assert.rejects(
+    () => credentialStore.save({ username: 'dr_siti', password: 'other' }),
+    /already saved/i,
+  );
+
+  // Switch active account back to legacy
+  const revBeforeSelect = snap.revision;
+  await credentialStore.select('legacy');
+  snap = credentialStore.getSnapshot();
+  assert.equal(snap.activeId, 'legacy');
+  assert.equal(snap.username, 'legacy_user');
+  assert.ok(snap.revision > revBeforeSelect);
+
+  // Edit existing account in place
+  await credentialStore.save({
+    id: klinik.id,
+    label: 'Klinik 2',
+    username: 'dr_siti',
+    password: 'pw2-updated',
+  });
+  snap = credentialStore.getSnapshot();
+  assert.equal(snap.accounts.length, 2);
+  assert.equal(snap.activeId, klinik.id);
+  assert.equal(snap.password, 'pw2-updated');
+  assert.equal(snap.accounts.find((a) => a.id === klinik.id)?.label, 'Klinik 2');
+
+  // Remove active account -> falls back to remaining account
+  await credentialStore.remove(klinik.id);
+  snap = credentialStore.getSnapshot();
+  assert.equal(snap.accounts.length, 1);
+  assert.equal(snap.activeId, 'legacy');
+  assert.equal(snap.username, 'legacy_user');
+
+  // Remove last account -> clears SecureStore key and resets active username/password
+  await credentialStore.remove('legacy');
+  snap = credentialStore.getSnapshot();
+  assert.equal(snap.accounts.length, 0);
+  assert.equal(snap.activeId, null);
+  assert.equal(snap.username, '');
+  assert.equal(snap.password, '');
+  assert.equal(globalThis.__secureStoreData.has('pcare-helper.credentials.v1'), false);
+}
+
+// ---- 2c. Web sessionStorage fallback when SecureStore is unavailable ----
+{
+  const sessionMap = new Map();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  globalThis.__secureStoreAvailable = false;
+  globalThis.document = {};
+  globalThis.window = {
+    sessionStorage: {
+      getItem: (k) => sessionMap.get(k) ?? null,
+      setItem: (k, v) => { sessionMap.set(k, String(v)); },
+      removeItem: (k) => { sessionMap.delete(k); },
+    },
+  };
+  try {
+    const { credentialStore: webStore } = await import('../src/credentials.ts?web-shim-test');
+    await webStore.ready;
+    assert.equal(webStore.getSnapshot().error, null);
+    const saved = await webStore.save({ label: 'Web Clinic', username: 'web_user', password: 'pw' });
+    assert.equal(webStore.getSnapshot().accounts.length, 1);
+    assert.equal(sessionMap.has('pcare-helper.credentials.v1'), true);
+    await webStore.remove(saved.id);
+    assert.equal(webStore.getSnapshot().accounts.length, 0);
+    assert.equal(sessionMap.has('pcare-helper.credentials.v1'), false);
+  } finally {
+    globalThis.__secureStoreAvailable = true;
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
+}
+
+// ---- 3. Auto-login script (randomized name attr + BotDetect + input metadata) ----
+function runAutoLoginTest({
+  captchaMode,
+  captchaProvider,
+  useInputMeta,
+  turnstileValue = '',
+}) {
+  const posted = [];
+  let clicks = 0;
+
+  const makeInput = (props) => ({
+    ...props,
+    value: props.value ?? '',
+    removeAttribute() {},
+    dispatchEvent() {},
+  });
+  const usernameEl = makeInput({ id: 'txtUser', name: 'username_abc123' });
+  const passwordEl = makeInput({ id: 'txtPass', name: 'password_xyz789' });
+  const turnstileEl = { value: turnstileValue };
+  const buttonEl = { click() { clicks += 1; } };
+  const metaEl = (val) => (useInputMeta ? { value: val, textContent: '' } : { textContent: val });
+
+  const sandbox = {
+    location: {
+      hostname: 'pcarejkn.bpjs-kesehatan.go.id',
+      pathname: '/eclaim/Login',
+    },
+    ReactNativeWebView: { postMessage: (m) => posted.push(JSON.parse(m)) },
+    document: {
+      createEvent: () => ({ initEvent() {} }),
+      querySelector(sel) {
+        if (sel.includes('username_')) return usernameEl;
+        if (sel.includes('password_')) return passwordEl;
+        if (sel.includes('cf-turnstile-response')) return turnstileEl;
+        return null;
+      },
+      getElementById(id) {
+        if (id === 'btnLogin') return buttonEl;
+        if (id === 'CaptchaMode') return metaEl(captchaMode);
+        if (id === 'CaptchaProvider') return metaEl(captchaProvider);
+        return null;
+      },
+    },
+    setInterval: () => 1,
+    clearInterval: () => {},
+  };
+  sandbox.window = sandbox;
+
+  const script = createAutoLoginInjection({
+    username: 'dr_budi',
+    password: 'secret',
+    revision: 1,
+  });
+  vm.runInNewContext(script, sandbox);
+  return {
+    usernameEl,
+    passwordEl,
+    turnstileEl,
+    getClicks: () => clicks,
+    posted,
+    state: sandbox.__pcareAutoLogin,
+  };
+}
+
+const botdetect = runAutoLoginTest({
+  captchaMode: '1',
+  captchaProvider: 'botdetect',
+  useInputMeta: true,
+});
+assert.equal(botdetect.usernameEl.value, 'dr_budi');
+assert.equal(botdetect.passwordEl.value, 'secret');
+assert.equal(botdetect.getClicks(), 0, 'BotDetect must not auto-submit while user types');
+assert.equal(botdetect.state.stopped, true);
+assert.ok(botdetect.posted.some((m) => m.text.includes('Solve the human check')));
+
+const turnstilePending = runAutoLoginTest({
+  captchaMode: '1',
+  captchaProvider: 'turnstile',
+  useInputMeta: false,
+  turnstileValue: '',
+});
+assert.equal(turnstilePending.usernameEl.value, '', 'Must not fill inputs while Turnstile is verifying');
+assert.equal(turnstilePending.passwordEl.value, '', 'Must not fill password while Turnstile is verifying');
+assert.equal(turnstilePending.getClicks(), 0);
+assert.ok(turnstilePending.posted.some((m) => m.text === 'Solve the human check to sign in…'));
+// Once the human check resolves with a token, the next tick fills and submits once
+turnstilePending.turnstileEl.value = 'valid-token-123';
+turnstilePending.state.kick();
+assert.equal(turnstilePending.usernameEl.value, 'dr_budi');
+assert.equal(turnstilePending.passwordEl.value, 'secret');
+assert.equal(turnstilePending.getClicks(), 1);
+
+const noCaptcha = runAutoLoginTest({
+  captchaMode: '0',
+  captchaProvider: 'turnstile',
+  useInputMeta: false,
+});
+assert.equal(noCaptcha.getClicks(), 1, 'No-captcha login should submit once');
+
+// ---- 4. Compiled engine sandbox tests ----
+function createEngineHarness(
+  initialState,
+  { hasForm = true, failGetStateCount = 0, fastTimeout = false, onMessage } = {},
+) {
+  const state = structuredClone(initialState);
+  const messages = [];
+  const statuses = [];
+  let fetchCalls = 0;
+  let saveClicks = 0;
+  let remainingFailures = failGetStateCount;
+
+  const elements = {};
+  const alerts = [];
+  const radio = {
+    name: 'kunjSakitF',
+    value: 'false',
+    disabled: true,
+    checked: false,
+    click() { this.checked = true; },
+    dispatchEvent() {},
+    closest: () => null,
+  };
+  const tkp50 = {
+    id: 'tkp50',
+    disabled: true,
+    checked: false,
+    removeAttribute() { this.disabled = false; },
+    click() { this.checked = true; },
+    dispatchEvent() {},
+    closest: () => null,
+  };
+  const poli = {
+    id: 'poli',
+    disabled: false,
+    value: '',
+    querySelector: (s) => (s.includes('021') ? {} : null),
+    dispatchEvent() {},
+  };
+  const saveBtn = {
+    id: 'btnSimpanPendaftaran',
+    disabled: false,
+    click() {
+      saveClicks += 1;
+      alerts.push({
+        innerText: 'Berhasil disimpan',
+        remove() { alerts.length = 0; },
+      });
+    },
+  };
+
+  if (hasForm) {
+    elements.txttanggal = { value: '', dispatchEvent() {} };
+    elements.txtnokartu = { value: '', dispatchEvent() {} };
+    elements.btnCariPeserta = { click() {} };
+    elements.lblnokartu = { innerText: '' };
+    elements.lblnmpst = { innerText: 'Budi Santoso' };
+    elements.tkp50 = tkp50;
+    elements.poli = poli;
+    elements.btnSimpanPendaftaran = saveBtn;
+  }
+
+  const sandbox = {
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout: fastTimeout ? (fn, ms) => setTimeout(fn, Math.min(ms, 30)) : setTimeout,
+    clearTimeout,
+    Promise,
+    JSON,
+    Object,
+    Array,
+    Error,
+    Date,
+    Number,
+    String,
+    RegExp,
+    Math,
+    encodeURIComponent,
+    Event: class Event { constructor(type) { this.type = type; } },
+    location: { href: 'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Pendaftaran' },
+    document: {
+      readyState: 'complete',
+      body: { classList: { remove() {} } },
+      addEventListener() {},
+      getElementById: (id) => elements[id] ?? null,
+      querySelector(sel) {
+        if (sel.includes('kunjSakitF')) return hasForm ? radio : null;
+        if (sel.includes('cf-turnstile-response')) return { value: '' };
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes('.alert')) return [...alerts];
+        return [];
+      },
+    },
+    ReactNativeWebView: {
+      postMessage(raw) {
+        const msg = JSON.parse(raw);
+        messages.push(msg);
+        if (msg.type === 'status') statuses.push(msg.text);
+        if (onMessage) onMessage(msg, { state, radio, elements, sandbox });
+        if (msg.type === 'getState') {
+          if (remainingFailures > 0) {
+            remainingFailures -= 1;
+            return; // simulate bridge timeout
+          }
+          sandbox.__pcareResolve(msg.id, JSON.stringify(state));
+        } else if (msg.type === 'setState') {
+          if (msg.key === 'paused') state.paused = msg.value !== 'false';
+          else if (msg.key === 'delayMs') state.delayMs = Number(msg.value);
+          else state[msg.key] = JSON.parse(msg.value);
+          sandbox.__pcareResolve(msg.id, JSON.stringify({ ok: true }));
+        } else if (msg.type === 'fetchNumber') {
+          fetchCalls += 1;
+          const num = '000123456789' + fetchCalls;
+          if (elements.lblnokartu) elements.lblnokartu.innerText = num;
+          sandbox.__pcareResolve(msg.id, JSON.stringify({ ok: true, numbers: num }));
+        }
+      },
+    },
+  };
+  sandbox.window = sandbox;
+  vm.runInNewContext(ENGINE_INJECTION, sandbox);
+
+  return {
+    sandbox,
+    state,
+    messages,
+    statuses,
+    elements,
+    radio,
+    getFetchCalls: () => fetchCalls,
+    getSaveClicks: () => saveClicks,
+  };
+}
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 4a. Engine messages carry ctx + seq; ALL DONE sets paused=true; repeat Start re-emits ALL DONE
+{
+  const h = createEngineHarness({
+    tanggal: [],
+    dateGoals: {},
+    initialGoals: {},
+    paused: true,
+    delayMs: 20,
+    skipped: [],
+  });
+  assert.ok(h.messages[0].ctx && h.messages[0].seq === 1);
+  h.sandbox.PCareCore.start();
+  await wait(40);
+  assert.equal(h.state.paused, true, 'Empty queue must reset paused back to true');
+  assert.equal(h.statuses.at(-1), 'ALL DONE');
+
+  const beforeCount = h.statuses.filter((s) => s === 'ALL DONE').length;
+  h.sandbox.PCareCore.start();
+  await wait(40);
+  assert.equal(h.statuses.filter((s) => s === 'ALL DONE').length, beforeCount + 1);
+}
+
+// 4b. Non-form PCARE page (/Home) must not burn API card numbers and pauses cleanly
+{
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    { hasForm: false },
+  );
+  h.sandbox.PCareCore.start();
+  await wait(60);
+  assert.equal(h.getFetchCalls(), 0, 'Must not call fetchNumber when form is absent');
+  assert.ok(h.statuses.includes('Open Pendaftaran page…'));
+  h.sandbox.PCareCore.pause();
+  await wait(60);
+  assert.equal(h.state.paused, true);
+}
+
+// 4c. Pause interrupts waitSearch immediately without submitting
+{
+  const h = createEngineHarness({
+    tanggal: ['2026-08-16'],
+    dateGoals: { '2026-08-16': 2 },
+    initialGoals: { '2026-08-16': 2 },
+    paused: true,
+    delayMs: 20,
+    skipped: [],
+  });
+  h.sandbox.PCareCore.start();
+  await wait(60);
+  assert.ok(h.statuses.includes('Solve the human check…'));
+  h.sandbox.PCareCore.pause();
+  await wait(320);
+  assert.equal(h.statuses.at(-1), 'PAUSED', 'waitSearch must not overwrite PAUSED');
+  assert.equal(h.getSaveClicks(), 0);
+}
+
+// 4d. Concurrent UI add during waitSearch is preserved when active date saves
+{
+  let injectedSecondDate = false;
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      onMessage(msg, { state, radio }) {
+        if (!injectedSecondDate && msg.type === 'status' && msg.text === 'Solve the human check…') {
+          injectedSecondDate = true;
+          state.tanggal.push('2026-08-17');
+          state.dateGoals['2026-08-17'] = 5;
+          state.initialGoals['2026-08-17'] = 5;
+          radio.disabled = false;
+          setTimeout(() => h.sandbox.PCareCore.pause(), 260);
+        }
+      },
+    },
+  );
+  h.sandbox.PCareCore.start();
+  await wait(500);
+  assert.equal(h.getSaveClicks(), 1);
+  assert.equal(
+    h.state.dateGoals['2026-08-17'],
+    5,
+    'Concurrently added date goal must NOT be wiped by stale dateGoals write',
+  );
+}
+
+// 4e. Skip(true) interrupts waitSearch without submitting skipped date and ends cleanly on empty
+{
+  const h = createEngineHarness({
+    tanggal: ['2026-08-16'],
+    dateGoals: { '2026-08-16': 2 },
+    initialGoals: { '2026-08-16': 2 },
+    paused: true,
+    delayMs: 20,
+    skipped: [],
+  });
+  h.sandbox.PCareCore.start();
+  await wait(60);
+  h.state.tanggal = [];
+  h.state.dateGoals = {};
+  h.state.initialGoals = {};
+  h.state.paused = true;
+  h.sandbox.PCareCore.skip(true);
+  await wait(320);
+  assert.equal(h.getSaveClicks(), 0);
+  assert.equal(h.statuses.at(-1), 'ALL DONE');
+}
+
+// 4f. Bridge getState timeout recovers instead of permanently wedging `running = true`
+{
+  const h = createEngineHarness(
+    {
+      tanggal: [],
+      dateGoals: {},
+      initialGoals: {},
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    { failGetStateCount: 1, fastTimeout: true },
+  );
+  h.sandbox.PCareCore.start();
+  await wait(150);
+  assert.ok(h.statuses.includes('Failed > Retry'));
+  assert.equal(h.statuses.at(-1), 'ALL DONE', 'Loop must recover after getState timeout');
+  assert.equal(h.state.paused, true);
+}
+
+console.log('All verification checks passed!');

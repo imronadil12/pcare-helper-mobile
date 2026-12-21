@@ -1,0 +1,1099 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Alert,
+  Keyboard,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+
+import {
+  formatDelaySeconds,
+  MIN_DELAY_MS,
+  parseDelaySecondsToMs,
+  store,
+} from '../store';
+import {
+  card,
+  colors,
+  fonts,
+  heroCard,
+  quietCard,
+  radii,
+  spacing,
+} from '../theme';
+import { PcareState } from '../types';
+import {
+  expandDateRange,
+  formatDisplayDate,
+  formatShortDate,
+} from '../utils/date';
+import { ProgressBar } from './ProgressBar';
+import { SketchButton } from './SketchButton';
+import { SketchCalendarModal } from './SketchCalendarModal';
+
+type Props = {
+  state: PcareState;
+  expanded: boolean;
+  onToggle?: () => void;
+  variant?: 'bottom' | 'side';
+};
+
+export function QueuePanel({
+  state,
+  expanded,
+  onToggle,
+  variant = 'bottom',
+}: Props) {
+  const side = variant === 'side';
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+
+  useEffect(() => {
+    if (side || Platform.OS === 'web') return undefined;
+    const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardOpen(true));
+    const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardOpen(false));
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, [side]);
+
+  const active = state.tanggal[0];
+  const activeTotal = active
+    ? (state.initialGoals[active] ?? state.dateGoals[active] ?? 0)
+    : 0;
+  const activeRemaining = active ? (state.dateGoals[active] ?? activeTotal) : 0;
+  const activeDone = Math.max(0, activeTotal - activeRemaining);
+  const totalRemaining = state.tanggal.reduce(
+    (sum, date) => sum + (state.dateGoals[date] ?? 0),
+    0,
+  );
+
+  return (
+    <View
+      style={[
+        styles.shell,
+        !side && styles.shellBottom,
+        !side && expanded && keyboardOpen && styles.shellKeyboard,
+        side && styles.shellSide,
+      ]}
+    >
+      {expanded ? (
+        <View style={[styles.stickyHeader, side && styles.stickyHeaderSide]}>
+          {!side ? (
+            <View style={styles.grabberWrap} accessibilityElementsHidden>
+              <View style={styles.grabber} />
+            </View>
+          ) : null}
+          <PanelHeader
+            totalRemaining={totalRemaining}
+            dateCount={state.tanggal.length}
+            onToggle={onToggle}
+          />
+        </View>
+      ) : null}
+
+      {/* Keep the ScrollView mounted while collapsed so unsaved form drafts survive. */}
+      <ScrollView
+        style={[
+          styles.scroll,
+          side && styles.scrollSide,
+          !expanded && styles.hidden,
+        ]}
+        contentContainerStyle={[styles.content, side && styles.contentSide]}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
+        <AddDateForm queuedDates={state.tanggal} />
+        <QueueLedger state={state} />
+        <PaceCard state={state} />
+      </ScrollView>
+
+      {!expanded ? (
+        <CollapsedDock
+          count={state.tanggal.length}
+          active={active}
+          done={activeDone}
+          total={activeTotal}
+          onToggle={onToggle}
+          variant={variant}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+function PanelHeader({
+  totalRemaining,
+  dateCount,
+  onToggle,
+}: {
+  totalRemaining: number;
+  dateCount: number;
+  onToggle?: () => void;
+}) {
+  return (
+    <View style={styles.headerRow}>
+      <View style={styles.headerTitleGroup}>
+        <Text style={styles.heading}>Queue</Text>
+        {dateCount > 0 ? (
+          <View style={styles.summaryPill}>
+            <Text style={styles.summaryPillText}>{totalRemaining} left</Text>
+          </View>
+        ) : null}
+      </View>
+      {onToggle ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Hide queue panel"
+          onPress={onToggle}
+          style={({ pressed }) => [
+            styles.hidePill,
+            pressed && styles.pressedSoft,
+          ]}
+        >
+          <Text style={styles.hidePillText}>Hide ▾</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+function CollapsedDock({
+  count,
+  active,
+  done,
+  total,
+  onToggle,
+  variant = 'bottom',
+}: {
+  count: number;
+  active?: string;
+  done: number;
+  total: number;
+  onToggle?: () => void;
+  variant?: 'bottom' | 'side';
+}) {
+  const side = variant === 'side';
+  const more = count > 1 ? `+${count - 1}` : null;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel="Show queue panel"
+      onPress={onToggle}
+      style={({ pressed }) => [
+        styles.dock,
+        side && styles.dockSide,
+        pressed && styles.pressedSoft,
+      ]}
+    >
+      {!side ? (
+        <View style={styles.grabberWrapCompact} accessibilityElementsHidden>
+          <View style={styles.grabber} />
+        </View>
+      ) : null}
+
+      {active ? (
+        <>
+          <View style={styles.dockTopRow}>
+            <View style={styles.dockLeft}>
+              <View style={styles.activeDot} accessibilityElementsHidden />
+              <Text style={styles.dockDate} numberOfLines={1}>
+                {formatDisplayDate(active)}
+              </Text>
+              {more ? (
+                <View style={styles.moreChip}>
+                  <Text style={styles.moreChipText}>{more}</Text>
+                </View>
+              ) : null}
+            </View>
+            <Text style={styles.dockCounter}>
+              {done}/{total}
+            </Text>
+          </View>
+          <ProgressBar done={done} total={total} compact />
+        </>
+      ) : (
+        <View style={styles.dockEmptyRow}>
+          <Text style={styles.dockEmptyLabel}>Queue is empty</Text>
+          <Text style={styles.dockOpenCue}>Add dates ▴</Text>
+        </View>
+      )}
+    </Pressable>
+  );
+}
+
+const DEFAULT_QTY = '1000';
+
+function AddDateForm({ queuedDates }: { queuedDates: string[] }) {
+  const [startDate, setStartDate] = useState<string | null>(null);
+  const [endDate, setEndDate] = useState<string | null>(null);
+  const [qty, setQty] = useState(DEFAULT_QTY);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+
+  const rangeDates =
+    startDate && endDate ? expandDateRange(startDate, endDate) : null;
+  const isRange = Boolean(startDate && endDate && endDate !== startDate);
+
+  const handleAdd = () => {
+    setNotice(null);
+    if (!startDate) {
+      setError('Pick a visit date or range first.');
+      return;
+    }
+    const qtyNumber = Number(qty);
+    if (!isRange) {
+      const result = store.addDate(startDate, qtyNumber);
+      if (result) {
+        setError(result);
+        return;
+      }
+      setQty(DEFAULT_QTY);
+      setError(null);
+      return;
+    }
+
+    const result = store.addDateRange(startDate, endDate!, qtyNumber);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    setQty(DEFAULT_QTY);
+    setError(null);
+    setNotice(
+      result.skipped > 0
+        ? `Added ${result.added} ${result.added === 1 ? 'date' : 'dates'} (${result.skipped} already queued).`
+        : `Added ${result.added} ${result.added === 1 ? 'date' : 'dates'} to the queue.`,
+    );
+  };
+
+  const pickerLabel = !startDate
+    ? 'Pick date or range…'
+    : isRange
+      ? `${formatShortDate(startDate)} – ${formatShortDate(endDate!)}`
+      : formatDisplayDate(startDate);
+
+  const addButtonLabel =
+    isRange && rangeDates ? `Add ${rangeDates.length}` : 'Add';
+
+  return (
+    <View style={styles.composerCard}>
+      <View style={styles.composerHeader}>
+        <Text style={styles.cardTitle}>Add visit dates</Text>
+        {isRange && rangeDates ? (
+          <View style={styles.rangeBadge}>
+            <Text style={styles.rangeBadgeText}>
+              {rangeDates.length} days
+            </Text>
+          </View>
+        ) : null}
+      </View>
+
+      <View style={styles.addRow}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="Choose visit date or range"
+          onPress={() => setCalendarOpen(true)}
+          style={({ pressed }) => [
+            styles.dateButton,
+            startDate && styles.dateButtonPicked,
+            pressed && styles.pressedSoft,
+          ]}
+        >
+          <Text
+            style={[
+              styles.dateButtonText,
+              !startDate && styles.datePlaceholder,
+            ]}
+            numberOfLines={1}
+          >
+            {pickerLabel}
+          </Text>
+        </Pressable>
+
+        <TextInput
+          accessibilityLabel={isRange ? 'Quantity goal per date' : 'Quantity goal'}
+          style={styles.qtyInput}
+          value={qty}
+          onChangeText={(text) => {
+            setQty(text.replace(/[^0-9]/g, ''));
+            setError(null);
+          }}
+          onSubmitEditing={handleAdd}
+          keyboardType="number-pad"
+          returnKeyType="done"
+          maxLength={5}
+          placeholder={DEFAULT_QTY}
+          placeholderTextColor={colors.muted}
+        />
+
+        <SketchButton label={addButtonLabel} onPress={handleAdd} small quiet />
+      </View>
+
+      {error ? (
+        <Text
+          style={styles.error}
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+        >
+          {error}
+        </Text>
+      ) : notice ? (
+        <Text style={styles.notice} accessibilityLiveRegion="polite">
+          {notice}
+        </Text>
+      ) : null}
+
+      <SketchCalendarModal
+        visible={calendarOpen}
+        initialStart={startDate}
+        initialEnd={endDate}
+        queuedDates={queuedDates}
+        onConfirm={(nextStart, nextEnd) => {
+          setStartDate(nextStart);
+          setEndDate(nextEnd);
+          setError(null);
+          setNotice(null);
+        }}
+        onClose={() => setCalendarOpen(false)}
+      />
+    </View>
+  );
+}
+
+function confirmRemoveDate(date: string) {
+  const message = `${formatDisplayDate(date)} will be removed along with its progress.`;
+  if (Platform.OS === 'web') {
+    if (
+      typeof window !== 'undefined' &&
+      window.confirm(`Remove this date?\n\n${message}`)
+    ) {
+      store.removeDate(date);
+    }
+    return;
+  }
+  Alert.alert('Remove this date?', message, [
+    { text: 'Cancel', style: 'cancel' },
+    {
+      text: 'Remove',
+      style: 'destructive',
+      onPress: () => store.removeDate(date),
+    },
+  ]);
+}
+
+function QueueLedger({ state }: { state: PcareState }) {
+  if (state.tanggal.length === 0) {
+    return (
+      <View style={styles.emptyCard}>
+        <Text style={styles.emptyTitle}>Nothing queued yet</Text>
+        <Text style={styles.emptyBody}>
+          Pick a visit date and target quantity above, then press Start to begin
+          registrations.
+        </Text>
+      </View>
+    );
+  }
+
+  const [activeDate, ...upcoming] = state.tanggal;
+  const activeTotal =
+    state.initialGoals[activeDate] ?? state.dateGoals[activeDate] ?? 0;
+  const activeRemaining = state.dateGoals[activeDate] ?? activeTotal;
+  const activeDone = Math.max(0, activeTotal - activeRemaining);
+  const pct =
+    activeTotal > 0 ? Math.min(100, Math.round((activeDone / activeTotal) * 100)) : 0;
+
+  return (
+    <View style={styles.ledgerStack}>
+      {/* Active date hero card */}
+      <View style={styles.activeHeroCard}>
+        <View style={styles.activeHeroStrip}>
+          <View style={styles.activeHeroTitleRow}>
+            <View style={styles.activePill}>
+              <Text style={styles.activePillText}>Active</Text>
+            </View>
+            <Text style={styles.activeHeroDate} numberOfLines={1}>
+              {formatDisplayDate(activeDate)}
+            </Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`Remove ${formatDisplayDate(activeDate)}`}
+            onPress={() => confirmRemoveDate(activeDate)}
+            hitSlop={6}
+            style={({ pressed }) => [
+              styles.removeIconButton,
+              pressed && styles.pressedSoft,
+            ]}
+          >
+            <Text style={styles.removeIconText}>✕</Text>
+          </Pressable>
+        </View>
+
+        <View style={styles.activeHeroBody}>
+          <View style={styles.activeMetricsRow}>
+            <Text style={styles.activeBigCounter}>
+              {activeDone}
+              <Text style={styles.activeBigTotal}> / {activeTotal}</Text>
+            </Text>
+            <Text style={styles.activePct}>{pct}%</Text>
+          </View>
+          <ProgressBar done={activeDone} total={activeTotal} />
+          <Text style={styles.remainingCopy}>
+            {activeRemaining > 0
+              ? `${activeRemaining} ${activeRemaining === 1 ? 'entry' : 'entries'} remaining`
+              : 'All entries complete'}
+          </Text>
+        </View>
+      </View>
+
+      {/* Upcoming dates grouped cleanly in a single quiet ledger card */}
+      {upcoming.length > 0 ? (
+        <View style={styles.upcomingCard}>
+          <View style={styles.upcomingHeader}>
+            <Text style={styles.sectionLabel}>Up next</Text>
+            <Text style={styles.sectionCount}>{upcoming.length}</Text>
+          </View>
+          {upcoming.map((date, idx) => {
+            const total = state.initialGoals[date] ?? state.dateGoals[date] ?? 0;
+            const remaining = state.dateGoals[date] ?? total;
+            const done = Math.max(0, total - remaining);
+            return (
+              <View key={date} style={styles.upcomingRow}>
+                <View style={styles.seqCircle}>
+                  <Text style={styles.seqText}>{idx + 2}</Text>
+                </View>
+                <View style={styles.upcomingInfo}>
+                  <View style={styles.upcomingTitleLine}>
+                    <Text style={styles.upcomingDate} numberOfLines={1}>
+                      {formatDisplayDate(date)}
+                    </Text>
+                    <Text style={styles.upcomingCounter}>
+                      {done}/{total}
+                    </Text>
+                  </View>
+                  <ProgressBar done={done} total={total} compact />
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Remove ${formatDisplayDate(date)}`}
+                  onPress={() => confirmRemoveDate(date)}
+                  hitSlop={6}
+                  style={({ pressed }) => [
+                    styles.removeIconButton,
+                    pressed && styles.pressedSoft,
+                  ]}
+                >
+                  <Text style={styles.removeIconText}>✕</Text>
+                </Pressable>
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function PaceCard({ state }: { state: PcareState }) {
+  const [delayText, setDelayText] = useState(() =>
+    formatDelaySeconds(state.delayMs),
+  );
+  const editingDelayRef = useRef(false);
+
+  useEffect(() => {
+    if (!editingDelayRef.current) {
+      setDelayText(formatDelaySeconds(state.delayMs));
+    }
+  }, [state.delayMs]);
+
+  const commitDelay = () => {
+    editingDelayRef.current = false;
+    store.setDelay(parseDelaySecondsToMs(delayText));
+    setDelayText(formatDelaySeconds(store.get().delayMs));
+  };
+
+  return (
+    <View style={styles.paceCard}>
+      <View style={styles.delayRow}>
+        <View style={styles.delayLabels}>
+          <Text style={styles.settingTitle}>Delay between entries</Text>
+          <Text style={styles.settingHint}>
+            Minimum {formatDelaySeconds(MIN_DELAY_MS)} s
+          </Text>
+        </View>
+        <View style={styles.delayInputWrap}>
+          <TextInput
+            accessibilityLabel="Delay in seconds"
+            style={styles.delayInput}
+            value={delayText}
+            onFocus={() => {
+              editingDelayRef.current = true;
+            }}
+            onChangeText={(text) => {
+              // Allow digits plus a single `.` or `,` decimal separator.
+              const cleaned = text.replace(',', '.').replace(/[^0-9.]/g, '');
+              const parts = cleaned.split('.');
+              const next =
+                parts.length > 2
+                  ? `${parts[0]}.${parts.slice(1).join('')}`
+                  : cleaned;
+              setDelayText(next);
+              const ms = parseDelaySecondsToMs(next);
+              if (Number.isFinite(ms) && ms >= MIN_DELAY_MS) {
+                store.setDelay(ms);
+              }
+            }}
+            onEndEditing={commitDelay}
+            keyboardType="decimal-pad"
+            maxLength={6}
+            placeholder="3"
+            placeholderTextColor={colors.muted}
+          />
+          <Text style={styles.unitLabel}>s</Text>
+        </View>
+      </View>
+
+      <View style={styles.rowDivider} />
+
+      <View style={styles.skippedRow}>
+        <View style={styles.skippedLabels}>
+          <Text style={styles.settingTitle}>Skipped numbers</Text>
+          <Text style={styles.settingHint}>
+            {state.skipped.length === 0
+              ? 'No blocked cards recorded'
+              : `${state.skipped.length} blocked ${state.skipped.length === 1 ? 'card' : 'cards'} skipped this run`}
+          </Text>
+        </View>
+        {state.skipped.length > 0 ? (
+          <SketchButton
+            label="Clear"
+            variant="ghost"
+            small
+            quiet
+            onPress={() => store.clearSkipped()}
+          />
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  shell: {
+    backgroundColor: colors.paper,
+    maxHeight: '60%',
+  },
+  shellBottom: {
+    borderTopLeftRadius: radii.sheet,
+    borderTopRightRadius: radii.sheet,
+    borderTopWidth: 2,
+    borderLeftWidth: 2,
+    borderRightWidth: 2,
+    borderColor: colors.ink,
+    overflow: 'hidden',
+  },
+  shellKeyboard: {
+    maxHeight: '86%',
+  },
+  shellSide: {
+    flex: 1,
+    maxHeight: '100%',
+    borderTopWidth: 2,
+    borderTopColor: colors.ink,
+    borderLeftWidth: 2,
+    borderLeftColor: colors.ink,
+  },
+  grabberWrap: {
+    alignItems: 'center',
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.xs,
+  },
+  stickyHeader: {
+    paddingHorizontal: spacing.lg,
+    paddingBottom: spacing.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.divider,
+    backgroundColor: colors.paper,
+  },
+  stickyHeaderSide: {
+    paddingTop: spacing.md,
+  },
+  grabberWrapCompact: {
+    alignItems: 'center',
+    paddingBottom: spacing.xs,
+  },
+  grabber: {
+    width: 38,
+    height: 4,
+    borderRadius: radii.pill,
+    backgroundColor: colors.divider,
+  },
+  scroll: {
+    flexGrow: 0,
+  },
+  scrollSide: {
+    flexGrow: 1,
+  },
+  hidden: {
+    display: 'none',
+  },
+  content: {
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.xl,
+    gap: spacing.md,
+  },
+  contentSide: {
+    paddingTop: spacing.md,
+  },
+  pressedSoft: {
+    opacity: 0.72,
+  },
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  headerTitleGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  heading: {
+    fontFamily: fonts.display,
+    fontSize: 28,
+    color: colors.ink,
+    transform: [{ rotate: '-1deg' }],
+  },
+  summaryPill: {
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 3,
+    borderRadius: radii.pill,
+    backgroundColor: colors.paperRecessed,
+    borderWidth: 1,
+    borderColor: colors.divider,
+  },
+  summaryPillText: {
+    fontFamily: fonts.mono,
+    fontSize: 12,
+    color: colors.muted,
+  },
+  hidePill: {
+    minHeight: 44,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.pill,
+    backgroundColor: colors.paperRecessed,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    justifyContent: 'center',
+  },
+  hidePillText: {
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.ink,
+  },
+  dock: {
+    minHeight: 54,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.md,
+    backgroundColor: colors.surface,
+    justifyContent: 'center',
+    gap: spacing.sm,
+  },
+  dockSide: {
+    borderLeftWidth: 2,
+    borderLeftColor: colors.ink,
+  },
+  dockTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  dockLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  activeDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radii.pill,
+    backgroundColor: colors.primary,
+    flexShrink: 0,
+  },
+  dockDate: {
+    flexShrink: 1,
+    fontFamily: fonts.mono,
+    fontSize: 13,
+    color: colors.ink,
+  },
+  moreChip: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: radii.pill,
+    backgroundColor: colors.paperRecessed,
+  },
+  moreChipText: {
+    fontFamily: fonts.mono,
+    fontSize: 11,
+    color: colors.muted,
+  },
+  dockCounter: {
+    fontFamily: fonts.mono,
+    fontSize: 14,
+    color: colors.tealDeep,
+  },
+  dockEmptyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  dockEmptyLabel: {
+    fontFamily: fonts.sans,
+    fontSize: 14,
+    color: colors.muted,
+  },
+  dockOpenCue: {
+    fontFamily: fonts.sans,
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.tealDeep,
+  },
+  composerCard: {
+    ...card,
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  composerHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  cardTitle: {
+    fontFamily: fonts.display,
+    fontSize: 22,
+    color: colors.ink,
+  },
+  rangeBadge: {
+    paddingHorizontal: spacing.sm,
+    paddingVertical: 3,
+    borderRadius: radii.pill,
+    backgroundColor: colors.tealSoft,
+    borderWidth: 1,
+    borderColor: colors.primary,
+  },
+  rangeBadgeText: {
+    fontFamily: fonts.mono,
+    fontSize: 12,
+    color: colors.tealDeep,
+  },
+  addRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  dateButton: {
+    flex: 1,
+    minWidth: 132,
+    minHeight: 48,
+    justifyContent: 'center',
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.md,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.paper,
+  },
+  dateButtonPicked: {
+    backgroundColor: colors.tealSoft,
+    borderColor: colors.tealDeep,
+  },
+  dateButtonText: {
+    fontFamily: fonts.mono,
+    fontSize: 13,
+    color: colors.ink,
+  },
+  datePlaceholder: {
+    fontFamily: fonts.sans,
+    fontSize: 14,
+    color: colors.muted,
+  },
+  qtyInput: {
+    width: 76,
+    flexShrink: 0,
+    minHeight: 48,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radii.md,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.surfacePure,
+    fontFamily: fonts.mono,
+    fontSize: 16,
+    color: colors.ink,
+    textAlign: 'center',
+  },
+  error: {
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.dangerDeep,
+  },
+  notice: {
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.tealDeep,
+  },
+  emptyCard: {
+    ...quietCard,
+    padding: spacing.lg,
+    gap: spacing.xs,
+  },
+  emptyTitle: {
+    fontFamily: fonts.sans,
+    fontSize: 15,
+    fontWeight: '700',
+    color: colors.ink,
+  },
+  emptyBody: {
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    lineHeight: 19,
+    color: colors.muted,
+  },
+  ledgerStack: {
+    gap: spacing.md,
+  },
+  activeHeroCard: {
+    ...heroCard,
+    overflow: 'hidden',
+  },
+  activeHeroStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    paddingLeft: spacing.lg,
+    paddingRight: spacing.sm,
+    paddingVertical: spacing.sm,
+    backgroundColor: colors.tealSoft,
+    borderBottomWidth: 1.5,
+    borderBottomColor: colors.ink,
+  },
+  activeHeroTitleRow: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  activePill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: radii.pill,
+    backgroundColor: colors.tealDeep,
+  },
+  activePillText: {
+    fontFamily: fonts.sans,
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.surfacePure,
+  },
+  activeHeroDate: {
+    flexShrink: 1,
+    fontFamily: fonts.mono,
+    fontSize: 14,
+    color: colors.ink,
+  },
+  activeHeroBody: {
+    padding: spacing.lg,
+    gap: spacing.sm,
+  },
+  activeMetricsRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  activeBigCounter: {
+    fontFamily: fonts.mono,
+    fontSize: 24,
+    color: colors.ink,
+  },
+  activeBigTotal: {
+    fontFamily: fonts.monoRegular,
+    fontSize: 16,
+    color: colors.muted,
+  },
+  activePct: {
+    fontFamily: fonts.mono,
+    fontSize: 14,
+    color: colors.successDeep,
+  },
+  remainingCopy: {
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    color: colors.muted,
+  },
+  upcomingCard: {
+    ...quietCard,
+    overflow: 'hidden',
+  },
+  upcomingHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    backgroundColor: colors.paperRecessed,
+  },
+  sectionLabel: {
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.ink,
+  },
+  sectionCount: {
+    fontFamily: fonts.mono,
+    fontSize: 12,
+    color: colors.muted,
+  },
+  upcomingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    paddingLeft: spacing.lg,
+    paddingRight: spacing.sm,
+    paddingVertical: spacing.sm,
+    borderTopWidth: 1,
+    borderTopColor: colors.divider,
+  },
+  seqCircle: {
+    width: 26,
+    height: 26,
+    borderRadius: radii.pill,
+    backgroundColor: colors.paperRecessed,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  seqText: {
+    fontFamily: fonts.mono,
+    fontSize: 12,
+    color: colors.muted,
+  },
+  upcomingInfo: {
+    flex: 1,
+    gap: 6,
+  },
+  upcomingTitleLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  upcomingDate: {
+    flexShrink: 1,
+    fontFamily: fonts.mono,
+    fontSize: 13,
+    color: colors.ink,
+  },
+  upcomingCounter: {
+    fontFamily: fonts.mono,
+    fontSize: 12,
+    color: colors.muted,
+  },
+  removeIconButton: {
+    minWidth: 44,
+    minHeight: 44,
+    borderRadius: radii.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  removeIconText: {
+    fontFamily: fonts.mono,
+    fontSize: 15,
+    color: colors.dangerDeep,
+  },
+  paceCard: {
+    ...quietCard,
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  delayRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+  },
+  delayLabels: {
+    flex: 1,
+    minWidth: 150,
+    gap: 2,
+  },
+  settingTitle: {
+    fontFamily: fonts.sans,
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.ink,
+  },
+  settingHint: {
+    fontFamily: fonts.sans,
+    fontSize: 12,
+    color: colors.muted,
+  },
+  delayInputWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  delayInput: {
+    width: 78,
+    flexShrink: 0,
+    minHeight: 48,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radii.md,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.surfacePure,
+    fontFamily: fonts.mono,
+    fontSize: 16,
+    color: colors.ink,
+    textAlign: 'right',
+  },
+  unitLabel: {
+    fontFamily: fonts.mono,
+    fontSize: 13,
+    color: colors.muted,
+  },
+  rowDivider: {
+    height: 1,
+    backgroundColor: colors.divider,
+  },
+  skippedRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  skippedLabels: {
+    flex: 1,
+    gap: 2,
+  },
+});

@@ -1,0 +1,53 @@
+{
+  "expo": {
+    "name": "PCARE Helper",
+    "slug": "pcare-helper",
+    "version": "1.0.1",
+    "orientation": "default",
+    "platforms": [
+      "android",
+      "ios",
+      "web"
+    ],
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "backgroundColor": "#F4EDE0",
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.pcarehelper.app",
+      "versionCode": 2,
+      "adaptiveIcon": {
+        "backgroundColor": "#F4EDE0",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "plugins": [
+      "@react-native-community/datetimepicker",
+      "expo-font",
+      "expo-secure-store",
+      "expo-status-bar"
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "1e617160-ce25-460e-8de6-d9d27daaca9f"
+      }
+    },
+    "owner": "imronadil12",
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/1e617160-ce25-460e-8de6-d9d27daaca9f",
+      "checkAutomatically": "ON_LOAD",
+      "fallbackToCacheTimeout": 0,
+      "requestHeaders": {
+        "expo-channel-name": "production"
+      }
+    }
+  }
+}
