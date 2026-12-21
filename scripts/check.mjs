@@ -654,4 +654,49 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal(h.state.paused, true);
 }
 
+// 4g. Multi-second delay emits live 1s countdown statuses and interrupts cleanly on pause
+{
+  let countdownSeen = false;
+  let paused = false;
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 2 },
+      initialGoals: { '2026-08-16': 2 },
+      paused: true,
+      delayMs: 2200,
+      skipped: [],
+    },
+    {
+      onMessage(msg, { radio }) {
+        if (msg.type === 'status' && msg.text === 'Solve the human check…') {
+          radio.disabled = false;
+        }
+        if (
+          msg.type === 'status' &&
+          (msg.text === 'Saved (3s)' || msg.text === 'Saved (2s)')
+        ) {
+          countdownSeen = true;
+          if (!paused) {
+            paused = true;
+            setTimeout(() => h.sandbox.PCareCore.pause(), 10);
+          }
+        }
+      },
+    },
+  );
+  h.sandbox.PCareCore.start();
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline && (!countdownSeen || h.statuses.at(-1) !== 'PAUSED')) {
+    await wait(50);
+  }
+  assert.equal(
+    countdownSeen,
+    true,
+    `Expected live delay countdown status, got: ${JSON.stringify(h.statuses)}`,
+  );
+  assert.equal(h.statuses.at(-1), 'PAUSED');
+  assert.equal(h.getSaveClicks(), 1);
+}
+
 console.log('All verification checks passed!');

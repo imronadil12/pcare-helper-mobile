@@ -1,8 +1,10 @@
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
+import * as Updates from 'expo-updates';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   BackHandler,
   Keyboard,
   Platform,
@@ -84,6 +86,10 @@ export function PcareScreen() {
   const [showAddressBar, setShowAddressBar] = useState(false);
   const [showLoginSettings, setShowLoginSettings] = useState(false);
   const [webViewKey, setWebViewKey] = useState(0);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [reloadingUpdate, setReloadingUpdate] = useState(false);
+  const lastUpdateCheckRef = useRef(0);
+  const { isUpdatePending } = Updates.useUpdates();
   const [startUrl, setStartUrl] = useState(PCARE_URL);
   const [siteMode, setSiteMode] = useState<'phone' | 'desktop'>('phone');
   const [addressText, setAddressText] = useState(PCARE_URL);
@@ -458,6 +464,30 @@ export function PcareScreen() {
     };
   }, [running]);
 
+  // Check for EAS soft updates on launch and foreground resume (throttled).
+  useEffect(() => {
+    if (__DEV__ || Platform.OS === 'web' || !Updates.isEnabled) return undefined;
+    const checkAndFetch = () => {
+      const now = Date.now();
+      if (now - lastUpdateCheckRef.current < 5 * 60 * 1000) return;
+      lastUpdateCheckRef.current = now;
+      Updates.checkForUpdateAsync()
+        .then((res) => (res.isAvailable ? Updates.fetchUpdateAsync() : undefined))
+        .catch(() => undefined);
+    };
+    checkAndFetch();
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') checkAndFetch();
+    });
+    return () => sub.remove();
+  }, []);
+
+  const handleApplyUpdate = useCallback(() => {
+    if (reloadingUpdate) return;
+    setReloadingUpdate(true);
+    Updates.reloadAsync().catch(() => setReloadingUpdate(false));
+  }, [reloadingUpdate]);
+
   // Android hardware back navigates the WebView history first.
   useEffect(() => {
     if (Platform.OS === 'web') return undefined;
@@ -613,6 +643,36 @@ export function PcareScreen() {
           </View>
         </View>
       </View>
+
+      {isUpdatePending && !updateDismissed ? (
+        <View style={styles.updateBanner} accessibilityLiveRegion="polite">
+          <View style={styles.updateBannerLeft}>
+            <View style={styles.updateDot} accessibilityElementsHidden />
+            <Text style={styles.updateBannerText} numberOfLines={1}>
+              Update ready to apply
+            </Text>
+          </View>
+          <View style={styles.updateBannerActions}>
+            <SketchButton
+              label={reloadingUpdate ? 'Restarting…' : 'Restart'}
+              variant="primary"
+              small
+              quiet
+              disabled={reloadingUpdate}
+              onPress={handleApplyUpdate}
+            />
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss update notice"
+              onPress={() => setUpdateDismissed(true)}
+              hitSlop={6}
+              style={styles.updateDismiss}
+            >
+              <Text style={styles.updateDismissText}>✕</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
 
       <View style={[styles.body, isTabletLandscape && styles.bodyWide]}>
         <View style={styles.webArea}>
@@ -928,6 +988,58 @@ const styles = StyleSheet.create({
   },
   loginDotOnInk: {
     backgroundColor: colors.tealSoft,
+  },
+  updateBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    marginHorizontal: spacing.lg,
+    marginBottom: spacing.sm,
+    paddingLeft: spacing.md,
+    paddingRight: spacing.xs,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.md,
+    borderWidth: 1.5,
+    borderColor: colors.primary,
+    backgroundColor: colors.tealSoft,
+  },
+  updateBannerLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  updateDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radii.pill,
+    backgroundColor: colors.tealDeep,
+    flexShrink: 0,
+  },
+  updateBannerText: {
+    flexShrink: 1,
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.ink,
+  },
+  updateBannerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  updateDismiss: {
+    minWidth: 44,
+    minHeight: 44,
+    borderRadius: radii.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  updateDismissText: {
+    fontFamily: fonts.mono,
+    fontSize: 14,
+    color: colors.muted,
   },
   webArea: {
     flex: 1,

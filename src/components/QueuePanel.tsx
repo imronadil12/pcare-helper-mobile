@@ -92,6 +92,7 @@ export function QueuePanel({
           <PanelHeader
             totalRemaining={totalRemaining}
             dateCount={state.tanggal.length}
+            delayMs={state.delayMs}
             onToggle={onToggle}
           />
         </View>
@@ -119,6 +120,7 @@ export function QueuePanel({
           active={active}
           done={activeDone}
           total={activeTotal}
+          delayMs={state.delayMs}
           onToggle={onToggle}
           variant={variant}
         />
@@ -130,12 +132,15 @@ export function QueuePanel({
 function PanelHeader({
   totalRemaining,
   dateCount,
+  delayMs,
   onToggle,
 }: {
   totalRemaining: number;
   dateCount: number;
+  delayMs: number;
   onToggle?: () => void;
 }) {
+  const delayLabel = `${formatDelaySeconds(delayMs)}s`;
   return (
     <View style={styles.headerRow}>
       <View style={styles.headerTitleGroup}>
@@ -145,6 +150,12 @@ function PanelHeader({
             <Text style={styles.summaryPillText}>{totalRemaining} left</Text>
           </View>
         ) : null}
+        <View
+          style={styles.summaryPill}
+          accessibilityLabel={`Delay ${delayLabel}`}
+        >
+          <Text style={styles.summaryPillText}>{delayLabel}</Text>
+        </View>
       </View>
       {onToggle ? (
         <Pressable
@@ -168,6 +179,7 @@ function CollapsedDock({
   active,
   done,
   total,
+  delayMs,
   onToggle,
   variant = 'bottom',
 }: {
@@ -175,11 +187,13 @@ function CollapsedDock({
   active?: string;
   done: number;
   total: number;
+  delayMs: number;
   onToggle?: () => void;
   variant?: 'bottom' | 'side';
 }) {
   const side = variant === 'side';
   const more = count > 1 ? `+${count - 1}` : null;
+  const delayLabel = `${formatDelaySeconds(delayMs)}s`;
 
   return (
     <Pressable
@@ -212,15 +226,25 @@ function CollapsedDock({
                 </View>
               ) : null}
             </View>
-            <Text style={styles.dockCounter}>
-              {done}/{total}
-            </Text>
+            <View style={styles.dockRight}>
+              <View style={styles.moreChip}>
+                <Text style={styles.moreChipText}>{delayLabel}</Text>
+              </View>
+              <Text style={styles.dockCounter}>
+                {done}/{total}
+              </Text>
+            </View>
           </View>
           <ProgressBar done={done} total={total} compact />
         </>
       ) : (
         <View style={styles.dockEmptyRow}>
-          <Text style={styles.dockEmptyLabel}>Queue is empty</Text>
+          <View style={styles.dockLeft}>
+            <Text style={styles.dockEmptyLabel}>Queue is empty</Text>
+            <View style={styles.moreChip}>
+              <Text style={styles.moreChipText}>{delayLabel}</Text>
+            </View>
+          </View>
           <Text style={styles.dockOpenCue}>Add dates ▴</Text>
         </View>
       )}
@@ -723,6 +747,11 @@ const styles = StyleSheet.create({
   },
   dockLeft: {
     flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  dockRight: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,

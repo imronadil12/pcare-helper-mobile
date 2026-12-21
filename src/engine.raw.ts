@@ -30,6 +30,22 @@ export const ENGINE_SOURCE = `(() => {
   let pendingNumber = null;
   let abortReason = null;
 
+  /** Sleeps in short slices so Pause/Skip interrupt immediately, updating 1s countdowns. */
+  async function waitDelay(ms, label) {
+    if (ms < 1000) {
+      await sleep(ms);
+      return;
+    }
+    const end = Date.now() + ms;
+    while (true) {
+      if (abortReason) return;
+      const leftMs = end - Date.now();
+      if (leftMs <= 0) return;
+      status(label + ' (' + Math.ceil(leftMs / 1000) + 's)');
+      await sleep(Math.min(200, leftMs));
+    }
+  }
+
   // ---- bridge (replaces chrome.storage + runtime messaging) ----
   // Every message is sent over BOTH available channels — the native
   // postMessage interface and a custom-scheme navigation the app cancels —
@@ -423,7 +439,7 @@ export const ENGINE_SOURCE = `(() => {
             }
             pendingNumber = null;
             status('Skipped blocked ' + num);
-            await sleep(delay);
+            await waitDelay(delay, 'Skipped');
             continue;
           }
           if (searchResult !== 'ok') throw new Error('Search did not complete: ' + searchResult);
@@ -457,7 +473,7 @@ export const ENGINE_SOURCE = `(() => {
           }
           pendingNumber = null;
           status('Saved!');
-          await sleep(delay);
+          await waitDelay(delay, 'Saved');
         } catch (e) {
           if (abortReason === 'paused') {
             abortReason = null;
@@ -468,7 +484,7 @@ export const ENGINE_SOURCE = `(() => {
           log('Engine error: ' + ((e && e.message) || String(e)));
           status('Failed > Retry');
           clean();
-          await sleep(delay);
+          await waitDelay(delay, 'Failed · Retry');
         }
       }
     } finally {
