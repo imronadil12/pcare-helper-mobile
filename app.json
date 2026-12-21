@@ -10,14 +10,20 @@
       "web"
     ],
     "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#F4EDE0"
+    },
     "userInterfaceStyle": "light",
     "backgroundColor": "#F4EDE0",
+    "primaryColor": "#0E7C6B",
     "ios": {
       "supportsTablet": true
     },
     "android": {
       "package": "com.pcarehelper.app",
-      "versionCode": 2,
+      "versionCode": 3,
       "adaptiveIcon": {
         "backgroundColor": "#F4EDE0",
         "foregroundImage": "./assets/android-icon-foreground.png",
