@@ -26,6 +26,7 @@ import type {
   WebViewNavigationEvent,
 } from 'react-native-webview/lib/WebViewTypes';
 
+import appConfig from '../app.json';
 import { fetchNextNumber } from './api';
 import {
   createAutoLoginInjection,
@@ -50,6 +51,9 @@ import { colors, fonts, heroCard, radii, spacing } from './theme';
 import { EngineMessage } from './types';
 import { formatDisplayDate } from './utils/date';
 import { normalizeUrl } from './utils/url';
+
+const APP_VERSION = appConfig.expo.version;
+const APP_BUILD = appConfig.expo.android.versionCode;
 
 /**
  * Hosts the PCARE WebView full-time so the injected engine keeps running even
@@ -539,6 +543,11 @@ export function PcareScreen() {
 
   const addressBarVisible = showAddressBar || loadError;
   const hasSavedLogin = Boolean(credentials.username && credentials.password);
+  const otaId =
+    !Updates.isEmbeddedLaunch && Updates.updateId
+      ? Updates.updateId.slice(0, 6)
+      : '';
+  const buildLabel = `v${APP_VERSION} (${APP_BUILD}${otaId ? ` · ${otaId}` : ''})`;
 
   return (
     <View
@@ -560,7 +569,16 @@ export function PcareScreen() {
       >
         {!isPhoneLandscape ? (
           <View style={styles.titleRow}>
-            <Text style={styles.title}>PCARE Helper</Text>
+            <View style={styles.titleGroup}>
+              <Text style={styles.title}>PCARE Helper</Text>
+              <Text
+                style={styles.versionTag}
+                accessibilityLabel={`Version ${APP_VERSION}, build ${APP_BUILD}${otaId ? `, update ${otaId}` : ''}`}
+                numberOfLines={1}
+              >
+                {buildLabel}
+              </Text>
+            </View>
             <StatusChip status={statusText} />
           </View>
         ) : null}
@@ -962,12 +980,24 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: spacing.sm,
   },
+  titleGroup: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'baseline',
+    gap: 6,
+    flexShrink: 1,
+  },
   title: {
     flexShrink: 1,
     fontFamily: fonts.display,
     fontSize: 30,
     color: colors.ink,
     transform: [{ rotate: '-1deg' }],
+  },
+  versionTag: {
+    fontFamily: fonts.monoRegular,
+    fontSize: 11,
+    color: colors.muted,
   },
   commandRow: {
     flexDirection: 'row',

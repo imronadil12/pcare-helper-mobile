@@ -145,8 +145,10 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   function visibleAlerts() {
-    return [...document.querySelectorAll('.alert, .notify')]
-      .map((el) => (el.innerText || '').trim()).filter(Boolean);
+    return queryAllSafe(document, '.alert, .notify, .toast, .noty_text, .ui-pnotify-text')
+      .filter(isVisible)
+      .map((el) => (el.innerText || el.textContent || '').trim())
+      .filter(Boolean);
   }
 
   const CAPTCHA_TEXT_RE = /CAPTCHA|TURNSTILE|CLOUDFLARE|RECAPTCHA|HUMAN|ROBOT|BUKAN ROBOT|VERIFIKASI KEAMANAN|VERIFIKASI PENGUNJUNG|VERIFY YOU ARE HUMAN|CHALLENGE/i;
@@ -377,8 +379,10 @@ export const ENGINE_SOURCE = `(() => {
 
   // ---- participant verification ----
   function isParticipantFound(num) {
-    const card = (document.getElementById('lblnokartu') || {}).innerText || '';
-    const name = (document.getElementById('lblnmpst') || {}).innerText || '';
+    const cardEl = document.getElementById('lblnokartu');
+    const nameEl = document.getElementById('lblnmpst');
+    const card = cardEl ? (cardEl.innerText || cardEl.textContent || cardEl.value || '') : '';
+    const name = nameEl ? (nameEl.innerText || nameEl.textContent || nameEl.value || '') : '';
     const radio = document.querySelector('input[name="kunjSakitF"]');
     return {
       ok: !!radio && !radio.disabled &&
@@ -404,8 +408,8 @@ export const ENGINE_SOURCE = `(() => {
     : String(s).replace(/([^\\w-])/g, '\\\\$1'));
 
   function findPromotifRadio() {
+    let disabledFallback = null;
     for (const r of document.querySelectorAll('input[type="radio"]')) {
-      if (r.disabled) continue;
       let text = '';
       if (r.id) {
         const l = document.querySelector('label[for="' + escapeCss(r.id) + '"]');
@@ -413,10 +417,13 @@ export const ENGINE_SOURCE = `(() => {
       }
       const row = r.closest('label');
       if (row) text += ' ' + (row.innerText || '');
-      else if (r.parentElement) text += ' ' + r.parentElement.innerText.slice(0, 200);
-      if (PROMO_RE.test(text) || /promotif|preventif/i.test(r.value || '')) return r;
+      else if (r.parentElement) text += ' ' + (r.parentElement.innerText || '').slice(0, 200);
+      if (PROMO_RE.test(text) || /promotif|preventif/i.test(r.value || '')) {
+        if (!r.disabled) return r;
+        if (!disabledFallback) disabledFallback = r;
+      }
     }
-    return null;
+    return disabledFallback;
   }
 
   function forceCheck(r) {
@@ -432,6 +439,10 @@ export const ENGINE_SOURCE = `(() => {
         (r.id ? document.querySelector('label[for="' + escapeCss(r.id) + '"]') : null);
       if (row) row.click();
     }
+    if (!r.checked) {
+      r.checked = true;
+      r.dispatchEvent(new Event('change', { bubbles: true }));
+    }
     return !!r.checked;
   }
 
@@ -440,6 +451,7 @@ export const ENGINE_SOURCE = `(() => {
 
     const sehatDl = Date.now() + 3000;
     while (Date.now() < sehatDl) {
+      if (abortReason) return out;
       const s = document.querySelector('input[name="kunjSakitF"][value="false"]');
       if (s && !s.disabled) {
         if (!s.checked) s.click();
@@ -452,6 +464,7 @@ export const ENGINE_SOURCE = `(() => {
 
     const promoDl = Date.now() + 4000;
     while (Date.now() < promoDl) {
+      if (abortReason) return out;
       if (forceCheck(document.getElementById('tkp50') || findPromotifRadio())) {
         out.promotif = true;
         break;
@@ -462,14 +475,18 @@ export const ENGINE_SOURCE = `(() => {
     await sleep(150); // let the page's own scripts settle, then re-verify
     const sFinal = document.querySelector('input[name="kunjSakitF"][value="false"]');
     if (sFinal && !sFinal.disabled && !sFinal.checked) forceCheck(sFinal);
-    const pFinal = document.getElementById('tkp50');
+    const pFinal = document.getElementById('tkp50') || findPromotifRadio();
     if (pFinal && !pFinal.checked) forceCheck(pFinal);
 
-    const sel = document.getElementById('poli');
     for (let i = 0; i < 40; i++) {
+      if (abortReason) return out;
+      const sel = document.getElementById('poli');
       if (sel && !sel.disabled && sel.querySelector("option[value='021']")) {
         sel.value = '021';
         sel.dispatchEvent(new Event('change', { bubbles: true }));
+        if (window.jQuery) {
+          try { window.jQuery(sel).trigger('change'); } catch (e) {}
+        }
         await sleep(10);
         if (sel.value === '021') return out;
       }
@@ -478,32 +495,49 @@ export const ENGINE_SOURCE = `(() => {
     return out;
   }
 
-  // ---- post-save modals ----
-  async function handleNikModal() {
-    for (let i = 0; i < 25; i++) {
-      const modal = document.getElementById('updateNIK_modal');
-      const btn = document.getElementById('batalNIKSubmit_btn');
-      if (modal && btn && modal.classList.contains('in')) {
-        btn.click();
-        return true;
-      }
-      await sleep(8);
-    }
+  function findSimpanButton() {
+    const direct = document.getElementById('btnSimpanPendaftaran') || document.getElementById('btnSimpan');
+    if (direct) return direct;
+    const txtnokartu = document.getElementById('txtnokartu');
+    const scope =
+      document.getElementById('insertPendaftaran') ||
+      (txtnokartu && txtnokartu.closest ? txtnokartu.closest('form') : null) ||
+      document;
+    return queryAllSafe(scope, 'button, input[type="submit"], input[type="button"], a.btn')
+      .find((el) => {
+        if (!isVisible(el)) return false;
+        if (el.closest && el.closest('.modal, .bootbox, .swal2-container')) return false;
+        const label = String(el.innerText || el.textContent || el.value || '').trim();
+        return /^simpan\\b/i.test(label);
+      }) || null;
+  }
+
+  function isButtonDisabled(btn) {
+    if (!btn) return true;
+    if (btn.disabled) return true;
+    if (btn.getAttribute && btn.getAttribute('aria-disabled') === 'true') return true;
+    if (btn.classList && btn.classList.contains('disabled')) return true;
     return false;
   }
 
-  async function handleAntreanConfirm() {
-    for (let i = 0; i < 200; i++) {
-      const box = [...document.querySelectorAll('.bootbox')]
-        .find((m) => /antrean online/i.test(m.innerText || ''));
-      if (box) {
-        const confirmBtn = box.querySelector('.btn-warning');
-        if (confirmBtn) confirmBtn.click();
-        return true;
-      }
-      await sleep(8);
+  async function waitSimpanButton(timeoutMs) {
+    const dl = Date.now() + (timeoutMs || 3000);
+    while (Date.now() < dl) {
+      if (abortReason) return null;
+      const btn = findSimpanButton();
+      if (btn && !isButtonDisabled(btn)) return btn;
+      await sleep(50);
     }
-    return false;
+    return findSimpanButton();
+  }
+
+  function isNikModalOpen(modal) {
+    if (!modal) return false;
+    if (modal.classList && (modal.classList.contains('in') || modal.classList.contains('show'))) {
+      return true;
+    }
+    if (modal.classList && modal.classList.contains('modal')) return false;
+    return isVisible(modal);
   }
 
   function clean() {
@@ -525,27 +559,73 @@ export const ENGINE_SOURCE = `(() => {
     return hit;
   }
 
-  // ---- success waiter ----
+  const SAVE_FAIL_RE = /GAGAL|ERROR|TIDAK|DUPLIKAT|SUDAH TERDAFTAR|SUDAH DILAYANI|HARUS|WAJIB|BELUM|INVALID|PERINGATAN/i;
+
+  // ---- success waiter (handles NIK modal + Antrean confirm + alerts/modals concurrently) ----
   async function waitSuccess() {
-    for (let i = 0; i < 500; i++) {
+    const dl = Date.now() + 15000;
+    let lastNikClick = 0;
+    let lastAntreanClick = 0;
+
+    while (Date.now() < dl) {
+      if (abortReason) return { ok: false, aborted: true, reason: abortReason };
+
       const texts = visibleAlerts();
-      if (texts.length) return /Berhasil/i.test(texts.join(' | '));
-      const antrean = [...document.querySelectorAll('.bootbox')]
-        .find((m) => /antrean online/i.test(m.innerText || ''));
-      if (antrean) {
-        const confirmBtn = antrean.querySelector('.btn-warning');
-        if (confirmBtn) confirmBtn.click();
+      if (texts.length) {
+        const joined = texts.join(' | ');
+        if (/Berhasil/i.test(joined)) return { ok: true };
+        const errText = texts.find((t) => !CAPTCHA_TEXT_RE.test(t) && SAVE_FAIL_RE.test(t));
+        if (errText) return { ok: false, reason: 'Alert: ' + errText };
+      }
+
+      const nikModal = document.getElementById('updateNIK_modal');
+      const nikBtn = document.getElementById('batalNIKSubmit_btn');
+      if (nikModal && nikBtn && isNikModalOpen(nikModal)) {
+        if (Date.now() - lastNikClick > 800) {
+          nikBtn.click();
+          lastNikClick = Date.now();
+        }
         await sleep(50);
         continue;
       }
-      const validation = [...document.querySelectorAll(
-        '#insertPendaftaran div.error, #insertPendaftaran label.error, #insertPendaftaran span.error'
-      )].map((el) => (el.innerText || '').trim()).filter(Boolean);
-      if (validation.length) return false;
-      clean();
-      await sleep(8);
+
+      const antrean = queryAllSafe(document, '.bootbox')
+        .find((m) => isVisible(m) && /antrean online/i.test(m.innerText || m.textContent || ''));
+      if (antrean) {
+        if (Date.now() - lastAntreanClick > 800) {
+          const confirmBtn = antrean.querySelector('.btn-warning');
+          if (confirmBtn) confirmBtn.click();
+          lastAntreanClick = Date.now();
+        }
+        await sleep(50);
+        continue;
+      }
+
+      const openModals = queryAllSafe(document, '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert')
+        .filter((m) => isVisible(m) && m.id !== 'updateNIK_modal' && !isCaptchaContainer(m));
+      for (let i = 0; i < openModals.length; i++) {
+        const mText = String(openModals[i].innerText || openModals[i].textContent || '').trim();
+        if (!mText || /antrean online/i.test(mText)) continue;
+        if (/Berhasil/i.test(mText)) return { ok: true };
+        if (/GAGAL|ERROR|TIDAK DAPAT|TIDAK VALID|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT/i.test(mText)) {
+          return { ok: false, reason: 'Modal: ' + mText };
+        }
+      }
+
+      const validation = queryAllSafe(
+        document,
+        '#insertPendaftaran div.error, #insertPendaftaran label.error, #insertPendaftaran span.error',
+      )
+        .filter(isVisible)
+        .map((el) => (el.innerText || el.textContent || '').trim())
+        .filter(Boolean);
+      if (validation.length) {
+        return { ok: false, reason: 'Validation: ' + validation[0] };
+      }
+
+      await sleep(50);
     }
-    return false;
+    return { ok: false, reason: 'No success alert' };
   }
 
   // ---- main loop ----
@@ -653,17 +733,45 @@ export const ENGINE_SOURCE = `(() => {
 
           clean();
           const opts = await fastOptions();
-          if (!opts.promotif) throw new Error('Promotif Preventif not selected');
+          if (abortReason === 'paused') {
+            abortReason = null;
+            status('PAUSED');
+            return;
+          }
+          if (abortReason === 'skipped') {
+            abortReason = null;
+            continue;
+          }
+          if (!opts.promotif) throw new Error('Promotif not selected');
           status('Options ✓');
 
           [...document.querySelectorAll('.alert, .notify')].forEach((el) => el.remove());
-          const btn = document.getElementById('btnSimpanPendaftaran');
-          if (!btn || btn.disabled) throw new Error('Simpan button unavailable');
+          const btn = await waitSimpanButton(3000);
+          if (abortReason === 'paused') {
+            abortReason = null;
+            status('PAUSED');
+            return;
+          }
+          if (abortReason === 'skipped') {
+            abortReason = null;
+            continue;
+          }
+          if (!btn || isButtonDisabled(btn)) throw new Error('Simpan button unavailable');
+          status('Saving…');
           btn.click();
-          await handleNikModal();
-          await handleAntreanConfirm();
 
-          if (!(await waitSuccess())) throw new Error('No Success Alert Found');
+          const saveOutcome = await waitSuccess();
+          if (saveOutcome.aborted) {
+            if (abortReason === 'paused') {
+              abortReason = null;
+              status('PAUSED');
+              return;
+            }
+            abortReason = null;
+            continue;
+          }
+          if (!saveOutcome.ok) throw new Error(saveOutcome.reason || 'No success alert');
+          clean();
 
           // Re-read fresh state so dates added/removed while running aren't wiped.
           const latest = await getState();
@@ -683,11 +791,13 @@ export const ENGINE_SOURCE = `(() => {
             status('PAUSED');
             return;
           }
+          const reason = String((e && e.message) || e || 'Retry').replace(/\\s+/g, ' ').trim();
+          const shortReason = reason.length > 34 ? reason.slice(0, 33) + '…' : reason;
           console.error('Bot Error:', e);
-          log('Engine error: ' + ((e && e.message) || String(e)));
-          status('Failed > Retry');
+          log('Engine error: ' + reason);
+          status('Failed: ' + shortReason);
           clean();
-          await waitDelay(delay, 'Failed · Retry');
+          await waitDelay(delay, 'Failed: ' + shortReason);
         }
       }
     } finally {

@@ -386,6 +386,9 @@ function createEngineHarness(
     fastTimeout = false,
     initialToken = '',
     preserveCardOnFetch = false,
+    initialSimpanDisabled = false,
+    onPoliChange,
+    onSaveClick,
     onSearchClick,
     onMessage,
   } = {},
@@ -401,6 +404,7 @@ function createEngineHarness(
   const elements = {};
   const alerts = [];
   const modals = [];
+  const validationErrors = [];
   const turnstileInput = { value: initialToken };
   const radio = {
     name: 'kunjSakitF',
@@ -425,13 +429,21 @@ function createEngineHarness(
     disabled: false,
     value: '',
     querySelector: (s) => (s.includes('021') ? {} : null),
-    dispatchEvent() {},
+    dispatchEvent() {
+      if (onPoliChange) {
+        onPoliChange({ poli, saveBtn, elements, alerts, modals });
+      }
+    },
   };
   const saveBtn = {
     id: 'btnSimpanPendaftaran',
-    disabled: false,
+    disabled: initialSimpanDisabled,
     click() {
       saveClicks += 1;
+      if (onSaveClick) {
+        onSaveClick({ saveClicks, alerts, modals, elements, radio });
+        return;
+      }
       alerts.push({
         innerText: 'Berhasil disimpan',
         remove() { alerts.length = 0; },
@@ -495,6 +507,7 @@ function createEngineHarness(
       },
       querySelectorAll(sel) {
         if (sel.includes('.alert')) return [...alerts];
+        if (sel.includes('#insertPendaftaran')) return [...validationErrors];
         if (sel.includes('.modal.in')) return [...modals];
         if (sel.includes('cf-turnstile-response')) return [turnstileInput];
         return [];
@@ -537,6 +550,7 @@ function createEngineHarness(
     elements,
     alerts,
     modals,
+    validationErrors,
     turnstileInput,
     radio,
     getFetchCalls: () => fetchCalls,
@@ -630,7 +644,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
           state.dateGoals['2026-08-17'] = 5;
           state.initialGoals['2026-08-17'] = 5;
           radio.disabled = false;
-          setTimeout(() => h.sandbox.PCareCore.pause(), 260);
+        }
+        if (msg.type === 'status' && msg.text === 'Saved!') {
+          setTimeout(() => h.sandbox.PCareCore.pause(), 0);
         }
       },
     },
@@ -682,7 +698,10 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   );
   h.sandbox.PCareCore.start();
   await wait(150);
-  assert.ok(h.statuses.includes('Failed > Retry'));
+  assert.ok(
+    h.statuses.some((s) => s.startsWith('Failed:')),
+    `Expected failure status with reason, got: ${JSON.stringify(h.statuses)}`,
+  );
   assert.equal(h.statuses.at(-1), 'ALL DONE', 'Loop must recover after getState timeout');
   assert.equal(h.state.paused, true);
 }
@@ -860,6 +879,104 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal(h.getSearchClicks(), 2, 'Engine should click Search once after fresh CAPTCHA token if page did not auto-submit');
   assert.equal(h.getSaveClicks(), 1);
   assert.equal(h.state.skipped.length, 0);
+  h.sandbox.PCareCore.pause();
+}
+
+// 4k. Delayed Simpan enable + hidden validation error + late NIK modal (>200ms) all succeed
+{
+  let nikDismissed = false;
+  const nikClasses = new Set(['modal']);
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'valid-tok',
+      initialSimpanDisabled: true,
+      onSearchClick({ radio }) {
+        radio.disabled = false;
+      },
+      onPoliChange({ poli, saveBtn }) {
+        if (poli.value === '021') {
+          setTimeout(() => { saveBtn.disabled = false; }, 120);
+        }
+      },
+      onSaveClick({ alerts }) {
+        // Pop NIK modal 280ms later (past the old 200ms handleNikModal window).
+        setTimeout(() => {
+          nikClasses.add('in');
+        }, 280);
+        h.elements.batalNIKSubmit_btn = {
+          click() {
+            nikDismissed = true;
+            nikClasses.delete('in');
+            alerts.push({
+              innerText: 'Data Berhasil disimpan',
+              remove() { alerts.length = 0; },
+            });
+          },
+        };
+      },
+    },
+  );
+  h.elements.updateNIK_modal = {
+    id: 'updateNIK_modal',
+    classList: { contains: (c) => nikClasses.has(c) },
+  };
+  // Hidden jQuery Validate error label must NOT cause waitSuccess to fail.
+  h.validationErrors.push({
+    innerText: 'Wajib diisi',
+    style: { display: 'none' },
+  });
+
+  h.sandbox.PCareCore.start();
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline && h.state.tanggal.length > 0) {
+    await wait(50);
+  }
+  assert.equal(h.getSaveClicks(), 1, 'Should wait for Simpan button to enable and click it');
+  assert.equal(nikDismissed, true, 'Late NIK modal must be dismissed instead of wiped by clean()');
+  assert.equal(h.state.tanggal.length, 0);
+  h.sandbox.PCareCore.pause();
+}
+
+// 4l. Unavailable Simpan button surfaces exact failure reason in status
+{
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'valid-tok',
+      initialSimpanDisabled: true,
+      fastTimeout: true,
+      onSearchClick({ radio }) {
+        radio.disabled = false;
+      },
+    },
+  );
+  h.sandbox.PCareCore.start();
+  const deadline = Date.now() + 4500;
+  while (
+    Date.now() < deadline &&
+    !h.statuses.some((s) => s.includes('Simpan button unavailable'))
+  ) {
+    await wait(50);
+  }
+  assert.ok(
+    h.statuses.some((s) => s.includes('Failed: Simpan button unavailable')),
+    `Expected exact Simpan failure reason, got: ${JSON.stringify(h.statuses)}`,
+  );
   h.sandbox.PCareCore.pause();
 }
 
