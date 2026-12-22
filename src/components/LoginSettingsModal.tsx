@@ -1,11 +1,13 @@
 import {
   type ComponentRef,
+  useEffect,
   useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
 import {
   Alert,
+  Keyboard,
   Modal,
   Platform,
   Pressable,
@@ -13,6 +15,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -35,6 +38,38 @@ type Props = {
 
 export function LoginSettingsModal({ visible, onClose }: Props) {
   const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const closedWindowHeightRef = useRef(windowHeight);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  if (keyboardHeight === 0) {
+    closedWindowHeightRef.current = windowHeight;
+  }
+
+  useEffect(() => {
+    if (!visible || Platform.OS === 'web') {
+      setKeyboardHeight(0);
+      return undefined;
+    }
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const show = Keyboard.addListener(showEvent, (event) => {
+      setKeyboardHeight(event.endCoordinates?.height ?? 0);
+      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 80);
+    });
+    const hide = Keyboard.addListener(hideEvent, () => setKeyboardHeight(0));
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, [visible]);
+
+  const windowShrunk = Math.max(0, closedWindowHeightRef.current - windowHeight);
+  const keyboardLift =
+    keyboardHeight > 0
+      ? Math.max(0, keyboardHeight - windowShrunk - insets.bottom)
+      : 0;
+
   const saved = useSyncExternalStore(
     credentialStore.subscribe,
     credentialStore.getSnapshot,
@@ -185,7 +220,7 @@ export function LoginSettingsModal({ visible, onClose }: Props) {
           styles.container,
           {
             paddingTop: insets.top + spacing.md,
-            paddingBottom: insets.bottom,
+            paddingBottom: insets.bottom + keyboardLift,
             paddingLeft: insets.left,
             paddingRight: insets.right,
           },
@@ -204,6 +239,7 @@ export function LoginSettingsModal({ visible, onClose }: Props) {
         </View>
 
         <ScrollView
+          ref={scrollRef}
           style={styles.scroll}
           contentContainerStyle={styles.content}
           showsVerticalScrollIndicator={false}

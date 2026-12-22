@@ -1,10 +1,11 @@
-import { useState } from 'react';
+import { ReactNode, useState } from 'react';
 import {
   AccessibilityState,
   Pressable,
   StyleProp,
   StyleSheet,
   Text,
+  View,
   ViewStyle,
 } from 'react-native';
 
@@ -28,6 +29,7 @@ type Props = {
   label: string;
   onPress: () => void;
   variant?: SketchButtonVariant;
+  icon?: ReactNode;
   disabled?: boolean;
   small?: boolean;
   /** Quiet buttons skip the chunky offset shadow so primary CTAs stand out. */
@@ -63,6 +65,7 @@ export function SketchButton({
   label,
   onPress,
   variant = 'primary',
+  icon,
   disabled = false,
   small = false,
   quiet = false,
@@ -96,23 +99,26 @@ export function SketchButton({
         style,
       ]}
     >
-      <Text
-        style={[
-          useHeroType ? styles.labelHero : styles.labelSans,
-          small && styles.labelSmall,
-          { color: FOREGROUNDS[variant] },
-        ]}
-        numberOfLines={2}
-      >
-        {label}
-      </Text>
+      <View style={styles.content}>
+        {icon}
+        <Text
+          style={[
+            useHeroType ? styles.labelHero : styles.labelSans,
+            small && styles.labelSmall,
+            { color: FOREGROUNDS[variant] },
+          ]}
+          numberOfLines={2}
+        >
+          {label}
+        </Text>
+      </View>
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
   base: {
-    minHeight: 48,
+    minHeight: 46,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.xs,
     borderRadius: radii.pill,
@@ -120,6 +126,12 @@ const styles = StyleSheet.create({
     borderColor: colors.ink,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  content: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
   },
   elevated: {
     boxShadow: buttonShadow,

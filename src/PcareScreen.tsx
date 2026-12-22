@@ -7,6 +7,7 @@ import {
   AppState,
   BackHandler,
   Keyboard,
+  Modal,
   Platform,
   Pressable,
   StyleSheet,
@@ -56,6 +57,31 @@ import { normalizeUrl } from './utils/url';
 const APP_VERSION = appConfig.expo.version;
 const APP_BUILD = appConfig.expo.android.versionCode;
 
+/** Pure geometric Play/Pause/Menu icons so Android never substitutes 3D emojis. */
+function PlayIcon() {
+  return <View style={styles.playTriangle} accessibilityElementsHidden />;
+}
+
+function PauseIcon() {
+  return (
+    <View style={styles.pauseBars} accessibilityElementsHidden>
+      <View style={styles.pauseBar} />
+      <View style={styles.pauseBar} />
+    </View>
+  );
+}
+
+function MoreDotsIcon({ active }: { active?: boolean }) {
+  const color = active ? colors.surfacePure : colors.ink;
+  return (
+    <View style={styles.moreDots} accessibilityElementsHidden>
+      <View style={[styles.moreDot, { backgroundColor: color }]} />
+      <View style={[styles.moreDot, { backgroundColor: color }]} />
+      <View style={[styles.moreDot, { backgroundColor: color }]} />
+    </View>
+  );
+}
+
 /**
  * Hosts the PCARE WebView full-time so the injected engine keeps running even
  * while the queue panel is open. The WebView is always mounted; the panel is
@@ -93,6 +119,7 @@ export function PcareScreen() {
   const [canGoBack, setCanGoBack] = useState(false);
   const [loadProgress, setLoadProgress] = useState(0);
   const [showAddressBar, setShowAddressBar] = useState(false);
+  const [showToolsMenu, setShowToolsMenu] = useState(false);
   const [showLoginSettings, setShowLoginSettings] = useState(false);
   const [webViewKey, setWebViewKey] = useState(0);
   const [updateDismissed, setUpdateDismissed] = useState(false);
@@ -581,18 +608,24 @@ export function PcareScreen() {
 
   const addressBarVisible = showAddressBar || loadError;
   const hasSavedLogin = Boolean(credentials.username && credentials.password);
+  const activeAccount = credentials.accounts.find(
+    (account) => account.id === credentials.activeId,
+  );
+  const activeDate = state.tanggal[0];
   const otaId =
     !Updates.isEmbeddedLaunch && Updates.updateId
       ? Updates.updateId.slice(0, 6)
       : '';
   const buildLabel = `v${APP_VERSION} (${APP_BUILD}${otaId ? ` · ${otaId}` : ''})`;
+  const toolsHasActiveBadge =
+    hasSavedLogin || siteMode === 'desktop' || addressBarVisible;
 
   return (
     <View
       style={[
         styles.container,
         {
-          paddingTop: insets.top + (isPhoneLandscape ? spacing.xs : spacing.sm),
+          paddingTop: insets.top + (isPhoneLandscape ? spacing.xs : 6),
           paddingBottom: insets.bottom,
           paddingLeft: insets.left,
           paddingRight: insets.right,
@@ -607,135 +640,58 @@ export function PcareScreen() {
       >
         {!isPhoneLandscape ? (
           <View style={styles.titleRow}>
-            <View style={styles.titleGroup}>
-              <Text style={styles.title}>PCARE Helper</Text>
+            <View style={styles.brandStack}>
+              <Text style={styles.title} numberOfLines={1}>
+                PCARE Helper
+              </Text>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Version ${APP_VERSION}, build ${APP_BUILD}${otaId ? `, update ${otaId}` : ''}. Tap to check for updates.`}
                 hitSlop={6}
                 onPress={handleCheckUpdate}
+                style={({ pressed }) => pressed && styles.utilityPressed}
               >
                 <Text style={styles.versionTag} numberOfLines={1}>
                   {checkingUpdate ? `${buildLabel} · checking…` : buildLabel}
                 </Text>
               </Pressable>
             </View>
-            <StatusChip status={statusText} />
+            <View style={styles.statusSlot}>
+              <StatusChip status={statusText} />
+            </View>
           </View>
         ) : null}
 
         <View style={styles.commandRow}>
           {isPhoneLandscape ? <StatusChip status={statusText} /> : null}
           <SketchButton
-            label={state.paused ? '▶ Start' : '❚❚ Pause'}
+            label={state.paused ? 'Start' : 'Pause'}
+            icon={state.paused ? <PlayIcon /> : <PauseIcon />}
             variant={state.paused ? 'primary' : 'pause'}
             small={isPhoneLandscape}
             accessibilityLabel={state.paused ? 'Start automation' : 'Pause automation'}
             onPress={state.paused ? handleStart : handlePause}
             style={styles.primaryAction}
           />
-          <View style={styles.utilityTray}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Skip active date"
-              accessibilityState={{ disabled: state.tanggal.length === 0 }}
-              disabled={state.tanggal.length === 0}
-              hitSlop={4}
-              onPress={handleSkip}
-              style={({ pressed }) => [
-                styles.utilityItem,
-                state.tanggal.length === 0 && styles.utilityDisabled,
-                pressed && state.tanggal.length > 0 && styles.utilityPressed,
-              ]}
-            >
-              <Text style={styles.utilityLabel} numberOfLines={1}>
-                Skip
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Site mode: ${siteMode}`}
-              accessibilityHint={`Switches browser to ${siteMode === 'phone' ? 'desktop' : 'phone'} mode`}
-              accessibilityState={{ selected: siteMode === 'desktop' }}
-              hitSlop={4}
-              onPress={handleToggleSite}
-              style={({ pressed }) => [
-                styles.utilityItem,
-                siteMode === 'desktop' && styles.utilityItemActive,
-                pressed && styles.utilityPressed,
-              ]}
-            >
-              <Text
-                style={[
-                  styles.utilityLabel,
-                  siteMode === 'desktop' && styles.utilityLabelActive,
-                ]}
-                numberOfLines={1}
-              >
-                {siteMode === 'phone' ? 'Phone' : 'Desk'}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Automatic login settings"
-              accessibilityHint="Manage saved PCARE accounts for automatic sign-in"
-              accessibilityState={{ expanded: showLoginSettings }}
-              hitSlop={4}
-              onPress={() => setShowLoginSettings(true)}
-              style={({ pressed }) => [
-                styles.utilityItem,
-                showLoginSettings && styles.utilityItemActive,
-                pressed && styles.utilityPressed,
-              ]}
-            >
-              <View style={styles.utilityLabelRow}>
-                {hasSavedLogin ? (
-                  <View
-                    style={[
-                      styles.loginDot,
-                      showLoginSettings && styles.loginDotOnInk,
-                    ]}
-                    accessibilityElementsHidden
-                  />
-                ) : null}
-                <Text
-                  style={[
-                    styles.utilityLabel,
-                    showLoginSettings && styles.utilityLabelActive,
-                  ]}
-                  numberOfLines={1}
-                >
-                  Login
-                </Text>
-              </View>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Address bar"
-              accessibilityState={{ expanded: addressBarVisible }}
-              accessibilityHint="Shows or hides page address, back, and reload controls"
-              hitSlop={4}
-              onPress={() => setShowAddressBar((value) => !value)}
-              style={({ pressed }) => [
-                styles.utilityItem,
-                addressBarVisible && styles.utilityItemActive,
-                pressed && styles.utilityPressed,
-              ]}
-            >
-              <Text
-                style={[
-                  styles.utilityLabel,
-                  addressBarVisible && styles.utilityLabelActive,
-                ]}
-                numberOfLines={1}
-              >
-                URL
-              </Text>
-            </Pressable>
-          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Tools menu"
+            accessibilityHint="Opens Skip, Site view, Automatic login, Address bar, and Reload"
+            accessibilityState={{ expanded: showToolsMenu }}
+            hitSlop={4}
+            onPress={() => setShowToolsMenu(true)}
+            style={({ pressed }) => [
+              styles.toolsButton,
+              isPhoneLandscape && styles.toolsButtonCompact,
+              showToolsMenu && styles.toolsButtonActive,
+              pressed && styles.utilityPressed,
+            ]}
+          >
+            <MoreDotsIcon active={showToolsMenu} />
+            {toolsHasActiveBadge && !showToolsMenu ? (
+              <View style={styles.toolsBadgeDot} accessibilityElementsHidden />
+            ) : null}
+          </Pressable>
         </View>
       </View>
 
@@ -1003,6 +959,179 @@ export function PcareScreen() {
         )}
       </View>
 
+      <Modal
+        visible={showToolsMenu}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowToolsMenu(false)}
+      >
+        <Pressable
+          style={styles.menuBackdrop}
+          onPress={() => setShowToolsMenu(false)}
+          accessibilityLabel="Close tools menu"
+        >
+          <View
+            style={[
+              styles.menuCard,
+              {
+                marginTop: insets.top + (isPhoneLandscape ? 54 : 102),
+                marginRight: Math.max(spacing.lg, insets.right + spacing.sm),
+              },
+            ]}
+            onStartShouldSetResponder={() => true}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Skip active date"
+              accessibilityState={{ disabled: !activeDate }}
+              disabled={!activeDate}
+              onPress={() => {
+                setShowToolsMenu(false);
+                handleSkip();
+              }}
+              style={({ pressed }) => [
+                styles.menuRow,
+                !activeDate && styles.utilityDisabled,
+                pressed && activeDate && styles.menuRowPressed,
+              ]}
+            >
+              <View style={styles.menuRowCopy}>
+                <Text style={styles.menuRowTitle}>Skip active date</Text>
+                <Text style={styles.menuRowMeta} numberOfLines={1}>
+                  {activeDate ? formatDisplayDate(activeDate) : 'No date queued'}
+                </Text>
+              </View>
+              <Text style={styles.menuRowCue}>Skip</Text>
+            </Pressable>
+
+            <View style={styles.menuDivider} />
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Site view: ${siteMode === 'phone' ? 'Phone' : 'Desktop'}`}
+              onPress={() => {
+                setShowToolsMenu(false);
+                handleToggleSite();
+              }}
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && styles.menuRowPressed,
+              ]}
+            >
+              <View style={styles.menuRowCopy}>
+                <Text style={styles.menuRowTitle}>Site view</Text>
+                <Text style={styles.menuRowMeta}>
+                  Switch to {siteMode === 'phone' ? 'desktop' : 'phone'} mode
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.menuBadge,
+                  siteMode === 'desktop' && styles.menuBadgeActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.menuBadgeText,
+                    siteMode === 'desktop' && styles.menuBadgeTextActive,
+                  ]}
+                >
+                  {siteMode === 'phone' ? 'Phone' : 'Desk'}
+                </Text>
+              </View>
+            </Pressable>
+
+            <View style={styles.menuDivider} />
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Automatic login settings"
+              onPress={() => {
+                setShowToolsMenu(false);
+                setShowLoginSettings(true);
+              }}
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && styles.menuRowPressed,
+              ]}
+            >
+              <View style={styles.menuRowCopy}>
+                <View style={styles.menuTitleWithDot}>
+                  {hasSavedLogin ? (
+                    <View style={styles.loginDot} accessibilityElementsHidden />
+                  ) : null}
+                  <Text style={styles.menuRowTitle}>Automatic login</Text>
+                </View>
+                <Text style={styles.menuRowMeta} numberOfLines={1}>
+                  {activeAccount
+                    ? activeAccount.label
+                    : hasSavedLogin
+                      ? credentials.username
+                      : 'Not configured'}
+                </Text>
+              </View>
+              <Text style={styles.menuRowCue}>Manage</Text>
+            </Pressable>
+
+            <View style={styles.menuDivider} />
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={addressBarVisible ? 'Hide address bar' : 'Show address bar'}
+              onPress={() => {
+                setShowToolsMenu(false);
+                setShowAddressBar((value) => !value);
+              }}
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && styles.menuRowPressed,
+              ]}
+            >
+              <View style={styles.menuRowCopy}>
+                <Text style={styles.menuRowTitle}>Address bar</Text>
+                <Text style={styles.menuRowMeta}>Back, URL, and navigation</Text>
+              </View>
+              <View
+                style={[
+                  styles.menuBadge,
+                  addressBarVisible && styles.menuBadgeActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.menuBadgeText,
+                    addressBarVisible && styles.menuBadgeTextActive,
+                  ]}
+                >
+                  {addressBarVisible ? 'On' : 'Off'}
+                </Text>
+              </View>
+            </Pressable>
+
+            <View style={styles.menuDivider} />
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Reload PCARE page"
+              onPress={() => {
+                setShowToolsMenu(false);
+                handleReload();
+              }}
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && styles.menuRowPressed,
+              ]}
+            >
+              <View style={styles.menuRowCopy}>
+                <Text style={styles.menuRowTitle}>Reload page</Text>
+                <Text style={styles.menuRowMeta}>Refresh PCARE in place</Text>
+              </View>
+              <Text style={styles.menuRowCue}>↻</Text>
+            </Pressable>
+          </View>
+        </Pressable>
+      </Modal>
+
       <LoginSettingsModal
         visible={showLoginSettings}
         onClose={() => setShowLoginSettings(false)}
@@ -1018,12 +1147,12 @@ const styles = StyleSheet.create({
   },
   header: {
     paddingHorizontal: spacing.lg,
-    paddingBottom: spacing.md,
-    gap: spacing.sm,
+    paddingBottom: spacing.sm,
+    gap: 6,
   },
   headerCompact: {
     paddingHorizontal: spacing.md,
-    paddingBottom: spacing.sm,
+    paddingBottom: spacing.xs,
   },
   body: {
     flex: 1,
@@ -1034,91 +1163,183 @@ const styles = StyleSheet.create({
   },
   titleRow: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.sm,
   },
-  titleGroup: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'baseline',
-    gap: 6,
-    flexShrink: 1,
+  brandStack: {
+    flexShrink: 0,
+    gap: 0,
   },
   title: {
-    flexShrink: 1,
     fontFamily: fonts.display,
-    fontSize: 30,
+    fontSize: 25,
+    lineHeight: 27,
     color: colors.ink,
-    transform: [{ rotate: '-1deg' }],
+    transform: [{ rotate: '-0.8deg' }],
   },
   versionTag: {
     fontFamily: fonts.monoRegular,
-    fontSize: 11,
+    fontSize: 10,
     color: colors.muted,
+  },
+  statusSlot: {
+    flex: 1,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
   },
   commandRow: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
     alignItems: 'center',
-    justifyContent: 'space-between',
     gap: spacing.sm,
   },
   primaryAction: {
-    flexGrow: 1,
-    minWidth: 112,
-    maxWidth: 320,
+    flex: 1,
   },
-  utilityTray: {
+  playTriangle: {
+    width: 0,
+    height: 0,
+    marginLeft: 2,
+    borderTopWidth: 6,
+    borderBottomWidth: 6,
+    borderLeftWidth: 10,
+    borderTopColor: 'transparent',
+    borderBottomColor: 'transparent',
+    borderLeftColor: colors.surfacePure,
+  },
+  pauseBars: {
     flexDirection: 'row',
     alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 2,
-    padding: 3,
+    gap: 3.5,
+  },
+  pauseBar: {
+    width: 3.5,
+    height: 12,
+    borderRadius: 1.5,
+    backgroundColor: colors.surfacePure,
+  },
+  toolsButton: {
+    width: 48,
+    height: 46,
     borderRadius: radii.pill,
     borderWidth: 1.5,
     borderColor: colors.ink,
     backgroundColor: colors.paperRecessed,
-  },
-  utilityItem: {
-    minHeight: 42,
-    paddingHorizontal: 10,
-    borderRadius: radii.pill,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
-  utilityItemActive: {
+  toolsButtonCompact: {
+    width: 44,
+    height: 44,
+  },
+  toolsButtonActive: {
     backgroundColor: colors.ink,
   },
+  moreDots: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  moreDot: {
+    width: 4.5,
+    height: 4.5,
+    borderRadius: radii.pill,
+  },
+  toolsBadgeDot: {
+    position: 'absolute',
+    top: 7,
+    right: 8,
+    width: 7,
+    height: 7,
+    borderRadius: radii.pill,
+    backgroundColor: colors.primary,
+    borderWidth: 1,
+    borderColor: colors.paperRecessed,
+  },
   utilityDisabled: {
-    opacity: 0.35,
+    opacity: 0.38,
   },
   utilityPressed: {
     opacity: 0.72,
   },
-  utilityLabelRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  utilityLabel: {
-    fontFamily: fonts.sans,
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.ink,
-  },
-  utilityLabelActive: {
-    color: colors.surfacePure,
-  },
   loginDot: {
-    width: 6,
-    height: 6,
+    width: 7,
+    height: 7,
     borderRadius: radii.pill,
     backgroundColor: colors.primary,
   },
-  loginDotOnInk: {
-    backgroundColor: colors.tealSoft,
+  menuBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(17, 24, 39, 0.24)',
+    alignItems: 'flex-end',
+  },
+  menuCard: {
+    ...heroCard,
+    width: 268,
+    maxWidth: '88%',
+    overflow: 'hidden',
+  },
+  menuRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    minHeight: 52,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  menuRowPressed: {
+    backgroundColor: colors.paper,
+  },
+  menuRowCopy: {
+    flex: 1,
+    gap: 2,
+  },
+  menuTitleWithDot: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  menuRowTitle: {
+    fontFamily: fonts.sans,
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.ink,
+  },
+  menuRowMeta: {
+    fontFamily: fonts.sans,
+    fontSize: 12,
+    color: colors.muted,
+  },
+  menuRowCue: {
+    fontFamily: fonts.mono,
+    fontSize: 12,
+    color: colors.tealDeep,
+  },
+  menuBadge: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.divider,
+    backgroundColor: colors.paperRecessed,
+  },
+  menuBadgeActive: {
+    borderColor: colors.ink,
+    backgroundColor: colors.ink,
+  },
+  menuBadgeText: {
+    fontFamily: fonts.mono,
+    fontSize: 11,
+    color: colors.muted,
+  },
+  menuBadgeTextActive: {
+    color: colors.surfacePure,
+  },
+  menuDivider: {
+    height: 1,
+    backgroundColor: colors.divider,
   },
   updateBanner: {
     flexDirection: 'row',

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { type ComponentRef, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Keyboard,
@@ -8,8 +8,10 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   formatDelaySeconds,
@@ -50,17 +52,63 @@ export function QueuePanel({
   variant = 'bottom',
 }: Props) {
   const side = variant === 'side';
-  const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const insets = useSafeAreaInsets();
+  const { height: windowHeight } = useWindowDimensions();
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const closedWindowHeightRef = useRef(windowHeight);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const focusedFieldRef = useRef<'qty' | 'delay' | null>(null);
+
+  if (keyboardHeight === 0) {
+    closedWindowHeightRef.current = windowHeight;
+  }
+
+  const scrollFocusedIntoView = useCallback((field: 'qty' | 'delay') => {
+    if (field === 'qty') {
+      scrollRef.current?.scrollTo({ y: 0, animated: true });
+    } else {
+      scrollRef.current?.scrollToEnd({ animated: true });
+    }
+  }, []);
 
   useEffect(() => {
-    if (side || Platform.OS === 'web') return undefined;
-    const show = Keyboard.addListener('keyboardDidShow', () => setKeyboardOpen(true));
-    const hide = Keyboard.addListener('keyboardDidHide', () => setKeyboardOpen(false));
+    if (Platform.OS === 'web') return undefined;
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const show = Keyboard.addListener(showEvent, (event) => {
+      setKeyboardHeight(event.endCoordinates?.height ?? 0);
+    });
+    const hide = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
     return () => {
       show.remove();
       hide.remove();
     };
-  }, [side]);
+  }, []);
+
+  useEffect(() => {
+    if (keyboardHeight <= 0 || !expanded || !focusedFieldRef.current) return undefined;
+    const target = focusedFieldRef.current;
+    const timer = setTimeout(() => scrollFocusedIntoView(target), 150);
+    return () => clearTimeout(timer);
+  }, [expanded, keyboardHeight, scrollFocusedIntoView]);
+
+  const handleFieldFocus = useCallback(
+    (field: 'qty' | 'delay') => {
+      focusedFieldRef.current = field;
+      setTimeout(() => scrollFocusedIntoView(field), 120);
+    },
+    [scrollFocusedIntoView],
+  );
+
+  // Guard against double-padding on older Android devices where adjustResize shrinks the window.
+  const windowShrunk = Math.max(0, closedWindowHeightRef.current - windowHeight);
+  const keyboardLift =
+    keyboardHeight > 0
+      ? Math.max(0, keyboardHeight - windowShrunk - insets.bottom)
+      : 0;
+  const keyboardOpen = keyboardHeight > 0;
 
   const active = state.tanggal[0];
   const activeTotal = active
@@ -79,6 +127,7 @@ export function QueuePanel({
         styles.shell,
         !side && styles.shellBottom,
         !side && expanded && keyboardOpen && styles.shellKeyboard,
+        expanded && keyboardLift > 0 && { paddingBottom: keyboardLift },
         side && styles.shellSide,
       ]}
     >
@@ -100,6 +149,7 @@ export function QueuePanel({
 
       {/* Keep the ScrollView mounted while collapsed so unsaved form drafts survive. */}
       <ScrollView
+        ref={scrollRef}
         style={[
           styles.scroll,
           side && styles.scrollSide,
@@ -109,9 +159,15 @@ export function QueuePanel({
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
-        <AddDateForm queuedDates={state.tanggal} />
+        <AddDateForm
+          queuedDates={state.tanggal}
+          onQtyFocus={() => handleFieldFocus('qty')}
+        />
         <QueueLedger state={state} />
-        <PaceCard state={state} />
+        <PaceCard
+          state={state}
+          onDelayFocus={() => handleFieldFocus('delay')}
+        />
       </ScrollView>
 
       {!expanded ? (
@@ -254,7 +310,13 @@ function CollapsedDock({
 
 const DEFAULT_QTY = '1000';
 
-function AddDateForm({ queuedDates }: { queuedDates: string[] }) {
+function AddDateForm({
+  queuedDates,
+  onQtyFocus,
+}: {
+  queuedDates: string[];
+  onQtyFocus?: () => void;
+}) {
   const [startDate, setStartDate] = useState<string | null>(null);
   const [endDate, setEndDate] = useState<string | null>(null);
   const [qty, setQty] = useState(DEFAULT_QTY);
@@ -346,6 +408,7 @@ function AddDateForm({ queuedDates }: { queuedDates: string[] }) {
           accessibilityLabel={isRange ? 'Quantity goal per date' : 'Quantity goal'}
           style={styles.qtyInput}
           value={qty}
+          onFocus={onQtyFocus}
           onChangeText={(text) => {
             setQty(text.replace(/[^0-9]/g, ''));
             setError(null);
@@ -526,7 +589,13 @@ function QueueLedger({ state }: { state: PcareState }) {
   );
 }
 
-function PaceCard({ state }: { state: PcareState }) {
+function PaceCard({
+  state,
+  onDelayFocus,
+}: {
+  state: PcareState;
+  onDelayFocus?: () => void;
+}) {
   const [delayText, setDelayText] = useState(() =>
     formatDelaySeconds(state.delayMs),
   );
@@ -560,6 +629,7 @@ function PaceCard({ state }: { state: PcareState }) {
             value={delayText}
             onFocus={() => {
               editingDelayRef.current = true;
+              onDelayFocus?.();
             }}
             onChangeText={(text) => {
               // Allow digits plus a single `.` or `,` decimal separator.
@@ -625,7 +695,7 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   shellKeyboard: {
-    maxHeight: '86%',
+    maxHeight: '96%',
   },
   shellSide: {
     flex: 1,
@@ -662,6 +732,7 @@ const styles = StyleSheet.create({
   },
   scroll: {
     flexGrow: 0,
+    flexShrink: 1,
   },
   scrollSide: {
     flexGrow: 1,
