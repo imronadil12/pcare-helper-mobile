@@ -795,15 +795,12 @@ export function PcareScreen() {
         </View>
       </View>
 
-      {statusText === 'Refresh page required' ||
-      statusText.startsWith('Solve the human check') ? (
+      {statusText === 'Refresh page required' ? (
         <View style={styles.refreshBanner} accessibilityLiveRegion="polite">
           <View style={styles.updateBannerLeft}>
             <View style={styles.refreshDot} accessibilityElementsHidden />
             <Text style={styles.updateBannerText} numberOfLines={1}>
-              {statusText === 'Refresh page required'
-                ? 'PCARE asked to refresh the page'
-                : 'Complete the check below, or reload if stuck'}
+              PCARE asked to refresh the page
             </Text>
           </View>
           <SketchButton
