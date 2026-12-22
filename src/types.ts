@@ -7,6 +7,17 @@
  * injected engine formats them identically in every timezone.
  */
 
+export type DateRecord = {
+  /** Cumulative entries saved by PCARE Helper for this date (persists after queue completes). */
+  appSaved: number;
+  /** Last confirmed Kunjungan Sehat total from PCARE Riwayat Pendaftaran Peserta. */
+  riwayatTotal?: number;
+  /** Last confirmed Konseling (Poli 021) count from Riwayat when detectable. */
+  riwayatKonseling?: number;
+  /** Timestamp (ms) of the last Riwayat confirmation. */
+  riwayatAt?: number;
+};
+
 export type PcareState = {
   /** ISO date queue (FIFO). `tanggal[0]` is the active date. */
   tanggal: string[];
@@ -22,6 +33,8 @@ export type PcareState = {
   skipped: string[];
   /** Whether the PCARE login page auto-fills/submits saved credentials. */
   autoLoginEnabled: boolean;
+  /** Persistent per-date input ledger (app saves + confirmed PCARE Riwayat counts). */
+  dateHistory: Record<string, DateRecord>;
 };
 
 export type StateKey =
@@ -36,6 +49,17 @@ type EngineMessageBase =
   | { type: 'getState'; id: number }
   | { type: 'setState'; id: number; key: StateKey; value: string }
   | { type: 'fetchNumber'; id: number }
+  | { type: 'recordSaved'; date: string }
+  | { type: 'riwayatCount'; date: string; total: number; konseling: number | null }
+  | {
+      type: 'riwayatResult';
+      id: number;
+      ok: boolean;
+      date?: string;
+      total?: number;
+      konseling?: number | null;
+      error?: string;
+    }
   | { type: 'status'; text: string }
   | { type: 'loginStatus'; text: string }
   | { type: 'engineReady' }
@@ -53,4 +77,5 @@ export const DEFAULT_STATE: PcareState = {
   delayMs: 3000,
   skipped: [],
   autoLoginEnabled: true,
+  dateHistory: {},
 };

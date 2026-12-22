@@ -44,6 +44,7 @@ type Props = {
   onToggle?: () => void;
   onSkip?: () => void;
   onEditingChange?: (editing: boolean) => void;
+  onCheckRiwayat?: (isoDate?: string) => Promise<{ ok: boolean; error?: string }>;
   variant?: 'bottom' | 'side';
 };
 
@@ -53,6 +54,7 @@ export const QueuePanel = memo(function QueuePanel({
   onToggle,
   onSkip,
   onEditingChange,
+  onCheckRiwayat,
   variant = 'bottom',
 }: Props) {
   const side = variant === 'side';
@@ -219,6 +221,11 @@ export const QueuePanel = memo(function QueuePanel({
           onQtyBlur={() => handleFieldBlur('qty')}
         />
         <QueueLedger state={state} onSkip={onSkip} />
+        <InputTrackerCard
+          state={state}
+          selectedDate={startDate}
+          onCheckRiwayat={onCheckRiwayat}
+        />
         <PaceCard
           state={state}
           expanded={expanded}
@@ -648,6 +655,13 @@ function QueueLedger({
             {activeRemaining > 0
               ? `${activeRemaining} ${activeRemaining === 1 ? 'entry' : 'entries'} remaining`
               : 'All entries complete'}
+            {(() => {
+              const rec = state.dateHistory[activeDate];
+              if (!rec || rec.riwayatTotal === undefined) return '';
+              return rec.riwayatKonseling !== undefined && rec.riwayatKonseling !== rec.riwayatTotal
+                ? ` · Riwayat: ${rec.riwayatKonseling} Konseling (${rec.riwayatTotal} Sehat)`
+                : ` · Riwayat Sehat: ${rec.riwayatTotal}`;
+            })()}
           </Text>
         </View>
       </View>
@@ -696,6 +710,207 @@ function QueueLedger({
           })}
         </View>
       ) : null}
+    </View>
+  );
+}
+
+function confirmClearHistory() {
+  const message = 'Clears saved counts for dates that are no longer in the active queue.';
+  if (Platform.OS === 'web') {
+    if (
+      typeof window !== 'undefined' &&
+      window.confirm(`Clear completed history?\n\n${message}`)
+    ) {
+      store.clearCompletedHistory();
+    }
+    return;
+  }
+  Alert.alert('Clear completed history?', message, [
+    { text: 'Cancel', style: 'cancel' },
+    {
+      text: 'Clear',
+      style: 'destructive',
+      onPress: () => store.clearCompletedHistory(),
+    },
+  ]);
+}
+
+function InputTrackerCard({
+  state,
+  selectedDate,
+  onCheckRiwayat,
+}: {
+  state: PcareState;
+  selectedDate: string | null;
+  onCheckRiwayat?: (isoDate?: string) => Promise<{ ok: boolean; error?: string }>;
+}) {
+  const [checkingKey, setCheckingKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const queuedSet = new Set(state.tanggal);
+  const trackedDates = Array.from(
+    new Set([...state.tanggal, ...Object.keys(state.dateHistory)]),
+  ).sort((a, b) => b.localeCompare(a));
+
+  const hasCompletedHistory = Object.keys(state.dateHistory).some(
+    (date) => !queuedSet.has(date),
+  );
+
+  const runCheck = async (isoDate?: string) => {
+    if (!onCheckRiwayat || checkingKey !== null) return;
+    const key = isoDate ?? '__current__';
+    setCheckingKey(key);
+    setError(null);
+    const res = await onCheckRiwayat(isoDate);
+    setCheckingKey(null);
+    if (!res.ok) {
+      setError(res.error ?? 'Could not read Riwayat Pendaftaran Peserta.');
+    }
+  };
+
+  const defaultCheckDate = selectedDate ?? state.tanggal[0] ?? undefined;
+
+  return (
+    <View style={styles.trackerCard}>
+      <View style={styles.trackerHeader}>
+        <View style={styles.trackerTitleGroup}>
+          <Text style={styles.sectionLabel}>Input by date</Text>
+          {trackedDates.length > 0 ? (
+            <Text style={styles.sectionCount}>{trackedDates.length}</Text>
+          ) : null}
+        </View>
+        <View style={styles.trackerHeaderActions}>
+          {hasCompletedHistory ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Clear completed date history"
+              onPress={confirmClearHistory}
+              hitSlop={4}
+              style={({ pressed }) => [
+                styles.trackerGhostBtn,
+                pressed && styles.pressedSoft,
+              ]}
+            >
+              <Text style={styles.trackerGhostBtnText}>Clear</Text>
+            </Pressable>
+          ) : null}
+          {onCheckRiwayat ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Confirm Kunjungan Sehat count from PCARE Riwayat"
+              disabled={checkingKey !== null}
+              onPress={() => void runCheck(defaultCheckDate)}
+              hitSlop={4}
+              style={({ pressed }) => [
+                styles.trackerSyncBtn,
+                checkingKey !== null && styles.skipPillDisabled,
+                pressed && checkingKey === null && styles.pressedSoft,
+              ]}
+            >
+              <Text style={styles.trackerSyncBtnText}>
+                {checkingKey === (defaultCheckDate ?? '__current__')
+                  ? 'Checking…'
+                  : '↻ Riwayat'}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
+
+      {error ? (
+        <Text
+          style={styles.trackerError}
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+        >
+          {error}
+        </Text>
+      ) : null}
+
+      {trackedDates.length === 0 ? (
+        <Text style={styles.trackerEmpty}>
+          Saved counts per date appear here automatically. Tap ↻ Riwayat on
+          Pendaftaran Pasien to confirm Kunjungan Sehat from PCARE.
+        </Text>
+      ) : (
+        trackedDates.map((date) => {
+          const rec = state.dateHistory[date];
+          const appSaved = rec?.appSaved ?? 0;
+          const riwayatTotal = rec?.riwayatTotal;
+          const riwayatKonseling = rec?.riwayatKonseling;
+          const isConfirmed = riwayatTotal !== undefined;
+          const primaryCount = riwayatKonseling ?? riwayatTotal ?? appSaved;
+          const isActive = state.tanggal[0] === date;
+          const isCheckingThis = checkingKey === date;
+
+          let detail = '';
+          if (isConfirmed) {
+            detail =
+              riwayatKonseling !== undefined && riwayatKonseling !== riwayatTotal
+                ? `Riwayat: ${riwayatKonseling} Konseling · ${riwayatTotal} Sehat`
+                : `Riwayat Sehat: ${riwayatTotal}`;
+            if (appSaved > 0) detail += ` · App: ${appSaved}`;
+          } else if (appSaved > 0) {
+            detail = `Saved by app · tap ↻ to confirm`;
+          } else {
+            detail = `Queued · tap ↻ to check Riwayat`;
+          }
+
+          return (
+            <View key={date} style={styles.trackerRow}>
+              <View style={styles.trackerRowInfo}>
+                <View style={styles.trackerDateLine}>
+                  {isActive ? (
+                    <View style={styles.activeDot} accessibilityElementsHidden />
+                  ) : null}
+                  <Text style={styles.trackerDateText} numberOfLines={1}>
+                    {formatDisplayDate(date)}
+                  </Text>
+                </View>
+                <Text style={styles.trackerDetailText} numberOfLines={2}>
+                  {detail}
+                </Text>
+              </View>
+
+              <View style={styles.trackerRowRight}>
+                <View
+                  style={[
+                    styles.trackerCountBadge,
+                    isConfirmed && styles.trackerCountBadgeConfirmed,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.trackerCountText,
+                      isConfirmed && styles.trackerCountTextConfirmed,
+                    ]}
+                  >
+                    {primaryCount}
+                  </Text>
+                </View>
+                {onCheckRiwayat ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Confirm ${formatDisplayDate(date)} from PCARE Riwayat`}
+                    disabled={checkingKey !== null}
+                    onPress={() => void runCheck(date)}
+                    hitSlop={4}
+                    style={({ pressed }) => [
+                      styles.trackerRowSync,
+                      checkingKey !== null && styles.skipPillDisabled,
+                      pressed && checkingKey === null && styles.pressedSoft,
+                    ]}
+                  >
+                    <Text style={styles.trackerRowSyncText}>
+                      {isCheckingThis ? '…' : '↻'}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+          );
+        })
+      )}
     </View>
   );
 }
@@ -1382,5 +1597,142 @@ const styles = StyleSheet.create({
   skippedLabels: {
     flex: 1,
     gap: 2,
+  },
+  trackerCard: {
+    ...quietCard,
+    overflow: 'hidden',
+  },
+  trackerHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+    backgroundColor: colors.paperRecessed,
+  },
+  trackerTitleGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  trackerHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  trackerGhostBtn: {
+    minHeight: 34,
+    paddingHorizontal: 10,
+    borderRadius: radii.pill,
+    justifyContent: 'center',
+  },
+  trackerGhostBtnText: {
+    fontFamily: fonts.sans,
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.muted,
+  },
+  trackerSyncBtn: {
+    minHeight: 34,
+    paddingHorizontal: 11,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.surface,
+    justifyContent: 'center',
+  },
+  trackerSyncBtnText: {
+    fontFamily: fonts.sans,
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.ink,
+  },
+  trackerError: {
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
+    fontFamily: fonts.sans,
+    fontSize: 12,
+    fontWeight: '600',
+    color: colors.dangerDeep,
+  },
+  trackerEmpty: {
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    lineHeight: 18,
+    color: colors.muted,
+  },
+  trackerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    paddingLeft: spacing.lg,
+    paddingRight: spacing.sm,
+    paddingVertical: spacing.sm,
+    borderTopWidth: 1,
+    borderTopColor: colors.divider,
+  },
+  trackerRowInfo: {
+    flex: 1,
+    gap: 2,
+  },
+  trackerDateLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  trackerDateText: {
+    flexShrink: 1,
+    fontFamily: fonts.mono,
+    fontSize: 13,
+    color: colors.ink,
+  },
+  trackerDetailText: {
+    fontFamily: fonts.sans,
+    fontSize: 12,
+    color: colors.muted,
+  },
+  trackerRowRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    flexShrink: 0,
+  },
+  trackerCountBadge: {
+    minWidth: 44,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radii.pill,
+    backgroundColor: colors.paperRecessed,
+    borderWidth: 1,
+    borderColor: colors.divider,
+    alignItems: 'center',
+  },
+  trackerCountBadgeConfirmed: {
+    backgroundColor: colors.tealSoft,
+    borderColor: colors.primary,
+  },
+  trackerCountText: {
+    fontFamily: fonts.mono,
+    fontSize: 14,
+    color: colors.ink,
+  },
+  trackerCountTextConfirmed: {
+    color: colors.tealDeep,
+  },
+  trackerRowSync: {
+    minWidth: 40,
+    minHeight: 40,
+    borderRadius: radii.pill,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  trackerRowSyncText: {
+    fontFamily: fonts.mono,
+    fontSize: 17,
+    color: colors.tealDeep,
   },
 });

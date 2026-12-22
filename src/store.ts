@@ -1,6 +1,11 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-import { DEFAULT_STATE, type PcareState, type StateKey } from './types';
+import {
+  DEFAULT_STATE,
+  type DateRecord,
+  type PcareState,
+  type StateKey,
+} from './types';
 import {
   expandDateRange,
   isValidDateKey,
@@ -32,7 +37,14 @@ type Listener = () => void;
  * half-written snapshot.
  */
 class StateStore {
-  private state: PcareState = { ...DEFAULT_STATE, tanggal: [], dateGoals: {}, initialGoals: {}, skipped: [] };
+  private state: PcareState = {
+    ...DEFAULT_STATE,
+    tanggal: [],
+    dateGoals: {},
+    initialGoals: {},
+    skipped: [],
+    dateHistory: {},
+  };
   private listeners = new Set<Listener>();
   private persistChain: Promise<void> = Promise.resolve();
   private readyPromise: Promise<void> | null = null;
@@ -213,6 +225,69 @@ class StateStore {
     this.mutate((s) => ({ ...s, delayMs: clamped }));
   }
 
+  /** Increments the persistent saved counter for a date whenever PCARE confirms a save. */
+  recordSaved(date: string): void {
+    if (!isValidDateKey(date)) return;
+    this.mutate((s) => {
+      const prev = s.dateHistory[date] ?? { appSaved: 0 };
+      return {
+        ...s,
+        dateHistory: {
+          ...s.dateHistory,
+          [date]: { ...prev, appSaved: prev.appSaved + 1 },
+        },
+      };
+    });
+  }
+
+  /** Stores a confirmed Kunjungan Sehat count read from PCARE Riwayat Pendaftaran Peserta. */
+  recordRiwayat(date: string, total: number, konseling: number | null): void {
+    if (!isValidDateKey(date)) return;
+    const safeTotal = Number.isFinite(total) && total >= 0 ? Math.trunc(total) : null;
+    if (safeTotal === null) return;
+    const safeKonseling =
+      konseling !== null && Number.isFinite(konseling) && konseling >= 0
+        ? Math.trunc(konseling)
+        : null;
+    this.mutate((s) => {
+      const prev = s.dateHistory[date] ?? { appSaved: 0 };
+      // Keep an earlier exact Konseling count only if the total hasn't changed.
+      const nextKonseling =
+        safeKonseling !== null
+          ? safeKonseling
+          : safeTotal === 0
+            ? 0
+            : prev.riwayatTotal === safeTotal
+              ? prev.riwayatKonseling
+              : undefined;
+      const nextEntry: DateRecord = {
+        appSaved: prev.appSaved,
+        riwayatTotal: safeTotal,
+        ...(nextKonseling !== undefined ? { riwayatKonseling: nextKonseling } : {}),
+        riwayatAt: Date.now(),
+      };
+      return {
+        ...s,
+        dateHistory: {
+          ...s.dateHistory,
+          [date]: nextEntry,
+        },
+      };
+    });
+  }
+
+  /** Removes saved history for dates no longer in the active queue. */
+  clearCompletedHistory(): void {
+    this.mutate((s) => {
+      const queued = new Set(s.tanggal);
+      const next: Record<string, DateRecord> = {};
+      Object.entries(s.dateHistory).forEach(([date, rec]) => {
+        if (queued.has(date)) next[date] = rec;
+      });
+      return { ...s, dateHistory: next };
+    });
+  }
+
   private mutate(produce: (state: PcareState) => PcareState): void {
     const next = produce(this.state);
     if (next === this.state) return;
@@ -270,7 +345,34 @@ class StateStore {
         ? raw.skipped.filter((n): n is string => typeof n === 'string')
         : [],
       autoLoginEnabled: raw.autoLoginEnabled !== false,
+      dateHistory: this.sanitizeDateHistory(raw.dateHistory),
     };
+  }
+
+  private sanitizeDateHistory(raw: unknown): Record<string, DateRecord> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: Record<string, DateRecord> = {};
+    Object.entries(raw as Record<string, unknown>).forEach(([key, value]) => {
+      if (!isValidDateKey(key) || !value || typeof value !== 'object' || Array.isArray(value)) {
+        return;
+      }
+      const rec = value as Record<string, unknown>;
+      const appSaved = Math.trunc(Number(rec.appSaved));
+      const riwayatTotal = rec.riwayatTotal !== undefined ? Math.trunc(Number(rec.riwayatTotal)) : NaN;
+      const riwayatKonseling =
+        rec.riwayatKonseling !== undefined ? Math.trunc(Number(rec.riwayatKonseling)) : NaN;
+      const riwayatAt = rec.riwayatAt !== undefined ? Math.trunc(Number(rec.riwayatAt)) : NaN;
+      const entry: DateRecord = {
+        appSaved: Number.isFinite(appSaved) && appSaved >= 0 ? appSaved : 0,
+      };
+      if (Number.isFinite(riwayatTotal) && riwayatTotal >= 0) entry.riwayatTotal = riwayatTotal;
+      if (Number.isFinite(riwayatKonseling) && riwayatKonseling >= 0) {
+        entry.riwayatKonseling = riwayatKonseling;
+      }
+      if (Number.isFinite(riwayatAt) && riwayatAt > 0) entry.riwayatAt = riwayatAt;
+      if (entry.appSaved > 0 || entry.riwayatTotal !== undefined) out[key] = entry;
+    });
+    return out;
   }
 
   private sanitizeCountMap(raw: unknown): Record<string, number> {

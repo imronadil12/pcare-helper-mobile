@@ -34,6 +34,16 @@ export const ENGINE_SOURCE = `(() => {
   let abortReason = null;
   let uiHeld = false;
   let lastAjaxInfo = '';
+  let lastRiwayatSig = '';
+  let riwayatSyncTimer = null;
+
+  function scheduleRiwayatSync(delayMs) {
+    if (riwayatSyncTimer) clearTimeout(riwayatSyncTimer);
+    riwayatSyncTimer = setTimeout(() => {
+      riwayatSyncTimer = null;
+      reportCurrentRiwayat();
+    }, delayMs || 350);
+  }
 
   function installAjaxProbe() {
     const jq = window.jQuery || window.$;
@@ -48,7 +58,10 @@ export const ENGINE_SOURCE = `(() => {
         return parts.length ? parts[parts.length - 1].slice(0, 14) : 'xhr';
       };
       doc.on('ajaxSend', function (_e, _xhr, s) { lastAjaxInfo = shortUrl(s) + ':...'; });
-      doc.on('ajaxComplete', function (_e, xhr, s) { lastAjaxInfo = shortUrl(s) + ':' + (xhr ? xhr.status : '?'); });
+      doc.on('ajaxComplete', function (_e, xhr, s) {
+        lastAjaxInfo = shortUrl(s) + ':' + (xhr ? xhr.status : '?');
+        scheduleRiwayatSync(350);
+      });
       doc.on('ajaxError', function (_e, xhr, s) { lastAjaxInfo = shortUrl(s) + '!E' + (xhr ? xhr.status : '?'); });
     } catch (e) {}
   }
@@ -178,6 +191,348 @@ export const ENGINE_SOURCE = `(() => {
     if (isNaN(d.getTime())) return v;
     const p = (n) => (n < 10 ? '0' + n : '' + n);
     return p(d.getDate()) + '-' + p(d.getMonth() + 1) + '-' + d.getFullYear();
+  }
+
+  function parsePcareDateToIso(raw) {
+    const s = String(raw || '').trim();
+    const dmy = /^(\\d{2})-(\\d{2})-(\\d{4})$/.exec(s);
+    if (dmy) return dmy[3] + '-' + dmy[2] + '-' + dmy[1];
+    if (/^\\d{4}-\\d{2}-\\d{2}$/.test(s)) return s;
+    return null;
+  }
+
+  // ---- Riwayat Pendaftaran Peserta (Kunjungan Sehat) reader ----
+  function findRiwayatDateInput(container) {
+    const inputs = queryAllSafe(container, 'input[type="text"], input:not([type])')
+      .filter((el) => el.id !== 'txttanggal' && el.id !== 'txtnokartu' && isVisible(el));
+    for (let i = 0; i < inputs.length; i++) {
+      const group = inputs[i].closest && inputs[i].closest('.form-group, .row, tr, div');
+      if (group && /tanggal/i.test(group.innerText || group.textContent || '')) {
+        return inputs[i];
+      }
+    }
+    return inputs.find((el) =>
+      /^\\d{2}-\\d{2}-\\d{4}$/.test(String(el.value || '').trim()) ||
+      /tgl|tanggal|date/i.test((el.id || '') + ' ' + (el.name || '')),
+    ) || null;
+  }
+
+  function findRiwayatSection() {
+    const selects = queryAllSafe(document, 'select');
+    let jenisSelect = null;
+    let sehatOptionVal = null;
+    for (let i = 0; i < selects.length; i++) {
+      const opts = [...(selects[i].options || [])];
+      const match = opts.find((o) => /kunjungan\\s*sehat/i.test(o.text || o.textContent || ''));
+      if (match) {
+        jenisSelect = selects[i];
+        sehatOptionVal = match.value;
+        break;
+      }
+    }
+    if (!jenisSelect) return null;
+
+    let container = jenisSelect.parentElement;
+    while (container && container !== document.body && container !== document.documentElement) {
+      const hasTable = !!(container.querySelector && container.querySelector('table'));
+      const hasDate = findRiwayatDateInput(container) !== null;
+      if (hasTable && hasDate) break;
+      container = container.parentElement;
+    }
+    if (!container || container === document.body || container === document.documentElement) {
+      container =
+        (jenisSelect.closest &&
+          jenisSelect.closest('.panel, .box, .card, .portlet, .widget-box, form')) ||
+        document;
+    }
+
+    const dateInput = findRiwayatDateInput(container);
+    const refreshBtn = queryAllSafe(
+      container,
+      'button, input[type="button"], input[type="submit"], a.btn',
+    ).find((el) =>
+      /^refresh$/i.test(String(el.innerText || el.textContent || el.value || '').trim()),
+    ) || null;
+    const table =
+      (container.querySelector && container.querySelector('table.dataTable')) ||
+      (container.querySelector && container.querySelector('.dataTables_wrapper table')) ||
+      (container.querySelector && container.querySelector('table')) ||
+      null;
+    const infoEl =
+      (container.querySelector && container.querySelector('.dataTables_info')) || null;
+    return {
+      container: container,
+      dateInput: dateInput,
+      jenisSelect: jenisSelect,
+      sehatOptionVal: sehatOptionVal,
+      refreshBtn: refreshBtn,
+      table: table,
+      infoEl: infoEl,
+    };
+  }
+
+  function readRiwayatSummary() {
+    const sec = findRiwayatSection();
+    if (!sec) return null;
+    const selectedOpt =
+      sec.jenisSelect.options && sec.jenisSelect.selectedIndex >= 0
+        ? sec.jenisSelect.options[sec.jenisSelect.selectedIndex]
+        : null;
+    const jenisText = selectedOpt ? String(selectedOpt.text || selectedOpt.textContent || '') : '';
+    if (!/kunjungan\\s*sehat/i.test(jenisText)) return null;
+
+    const dateIso = parsePcareDateToIso(sec.dateInput && sec.dateInput.value);
+    if (!dateIso) return null;
+
+    let total = null;
+    let konseling = null;
+    const jq = window.jQuery || window.$;
+    if (jq && sec.table && typeof jq === 'function') {
+      try {
+        const $t = jq(sec.table);
+        if (
+          jq.fn &&
+          jq.fn.dataTable &&
+          typeof jq.fn.dataTable.isDataTable === 'function' &&
+          jq.fn.dataTable.isDataTable(sec.table)
+        ) {
+          const api = $t.DataTable();
+          if (api && typeof api.page === 'function' && typeof api.page.info === 'function') {
+            const info = api.page.info();
+            if (info && typeof info.recordsTotal === 'number') total = info.recordsTotal;
+          }
+          if (api && typeof api.rows === 'function') {
+            const allData = api.rows().data();
+            const arr = allData && typeof allData.toArray === 'function' ? allData.toArray() : [];
+            if (total === null) total = arr.length;
+            if (total === 0) {
+              konseling = 0;
+            } else if (total !== null && arr.length >= total) {
+              let kCount = 0;
+              for (let i = 0; i < arr.length; i++) {
+                const rowText =
+                  typeof arr[i] === 'string'
+                    ? arr[i]
+                    : Array.isArray(arr[i])
+                      ? arr[i].join(' ')
+                      : JSON.stringify(arr[i] || '');
+                if (/\\bkonseling\\b/i.test(rowText)) kCount += 1;
+              }
+              konseling = kCount;
+            }
+          }
+        } else if (typeof $t.dataTable === 'function') {
+          const dt = $t.dataTable();
+          const settings = dt && typeof dt.fnSettings === 'function' ? dt.fnSettings() : null;
+          if (settings && typeof settings.fnRecordsTotal === 'function') {
+            total = settings.fnRecordsTotal();
+          }
+          if (dt && typeof dt.fnGetData === 'function') {
+            const arr = dt.fnGetData() || [];
+            if (total === 0) {
+              konseling = 0;
+            } else if (total !== null && arr.length >= total) {
+              let kCount = 0;
+              for (let i = 0; i < arr.length; i++) {
+                const rowText = Array.isArray(arr[i]) ? arr[i].join(' ') : JSON.stringify(arr[i] || '');
+                if (/\\bkonseling\\b/i.test(rowText)) kCount += 1;
+              }
+              konseling = kCount;
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
+    const infoText = sec.infoEl
+      ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
+      : '';
+    if (total === null && infoText) {
+      const m = /(?:of|dari)\\s+([\\d.,]+)\\s*(?:entries|entri|data)?/i.exec(infoText);
+      if (m) {
+        const parsed = Number(m[1].replace(/[.,]/g, ''));
+        if (Number.isFinite(parsed)) total = parsed;
+      }
+    }
+
+    if (total === null && sec.table) {
+      const emptyCell =
+        sec.table.querySelector && sec.table.querySelector('tbody td.dataTables_empty');
+      if (emptyCell) {
+        total = 0;
+        konseling = 0;
+      } else {
+        const bodyRows = queryAllSafe(sec.table, 'tbody tr');
+        const hasPaginate = !!(
+          sec.container.querySelector && sec.container.querySelector('.dataTables_paginate')
+        );
+        if (bodyRows.length > 0 && !hasPaginate) {
+          total = bodyRows.length;
+        }
+      }
+    }
+
+    // For server-side paginated tables, also detect exact Konseling total when the
+    // visible page shows the end of Konseling (followed by next Poli starting at No=1, or final entry).
+    if (konseling === null && sec.table && total !== null && total > 0) {
+      const bodyRows = queryAllSafe(sec.table, 'tbody tr');
+      const endRangeMatch = /(?:to|sampai)\\s+([\\d.,]+)\\s+(?:of|dari)\\s+([\\d.,]+)/i.exec(infoText);
+      const showingLastOverall = !!(
+        endRangeMatch &&
+        Number(endRangeMatch[1].replace(/[.,]/g, '')) === total &&
+        Number(endRangeMatch[2].replace(/[.,]/g, '')) === total
+      );
+      for (let i = 0; i < bodyRows.length; i++) {
+        const cells = queryAllSafe(bodyRows[i], 'td').map((c) =>
+          String(c.innerText || c.textContent || '').trim(),
+        );
+        if (cells.length >= 6 && /\\bkonseling\\b/i.test(cells.join(' '))) {
+          const noVal = Number(cells[0].replace(/\\D/g, ''));
+          const nextRow = bodyRows[i + 1];
+          const nextCells = nextRow
+            ? queryAllSafe(nextRow, 'td').map((c) => String(c.innerText || c.textContent || '').trim())
+            : null;
+          const nextStartsNewGroup = !!(
+            nextCells &&
+            nextCells.length >= 6 &&
+            !/\\bkonseling\\b/i.test(nextCells.join(' ')) &&
+            Number(nextCells[0].replace(/\\D/g, '')) === 1
+          );
+          if (
+            Number.isFinite(noVal) &&
+            noVal > 0 &&
+            (nextStartsNewGroup || (showingLastOverall && i === bodyRows.length - 1))
+          ) {
+            konseling = noVal;
+            break;
+          }
+        }
+      }
+    }
+
+    if (total === null) return null;
+    return { date: dateIso, total: total, konseling: konseling };
+  }
+
+  function reportCurrentRiwayat() {
+    const summary = readRiwayatSummary();
+    if (!summary) return null;
+    const sig = summary.date + ':' + summary.total + ':' + summary.konseling;
+    if (sig !== lastRiwayatSig) {
+      lastRiwayatSig = sig;
+      post({
+        type: 'riwayatCount',
+        date: summary.date,
+        total: summary.total,
+        konseling: summary.konseling,
+      });
+    }
+    return summary;
+  }
+
+  async function checkRiwayatForDate(reqId, isoDate) {
+    try {
+      const sec = findRiwayatSection();
+      if (!sec) {
+        post({
+          type: 'riwayatResult',
+          id: reqId,
+          ok: false,
+          error: 'Open Pendaftaran Pasien page first.',
+        });
+        return;
+      }
+      const jq = window.jQuery || window.$;
+      if (isoDate && sec.dateInput) {
+        const formatted = formatTanggal(isoDate);
+        sec.dateInput.value = formatted;
+        if (jq && typeof jq === 'function') {
+          try {
+            const $inp = jq(sec.dateInput);
+            if (typeof $inp.datepicker === 'function') $inp.datepicker('update', formatted);
+            $inp.trigger('change');
+          } catch (e) {
+            sec.dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        } else {
+          sec.dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }
+      if (sec.sehatOptionVal !== null && sec.jenisSelect.value !== sec.sehatOptionVal) {
+        sec.jenisSelect.value = sec.sehatOptionVal;
+        if (jq && typeof jq === 'function') {
+          try { jq(sec.jenisSelect).trigger('change'); } catch (e) {}
+        } else {
+          sec.jenisSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      }
+
+      const prevInfo = sec.infoEl
+        ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
+        : '';
+      const baseAjax = getAjaxActive();
+      if (sec.refreshBtn && !isButtonDisabled(sec.refreshBtn)) {
+        sec.refreshBtn.click();
+      }
+
+      // Wait for DataTables processing / AJAX response to settle.
+      const dl = Date.now() + 7000;
+      let sawActivity = false;
+      while (Date.now() < dl) {
+        await sleep(150);
+        const proc =
+          sec.container.querySelector && sec.container.querySelector('.dataTables_processing');
+        const processingVisible = !!(proc && isVisible(proc));
+        const ajaxBusy = getAjaxActive() > baseAjax;
+        const curInfo = sec.infoEl
+          ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
+          : '';
+        if (processingVisible || ajaxBusy || (curInfo && curInfo !== prevInfo)) {
+          sawActivity = true;
+        }
+        if (sawActivity && !processingVisible && !ajaxBusy) {
+          await sleep(250);
+          break;
+        }
+        if (!sawActivity && Date.now() > dl - 5200) {
+          // Table may already have the same info text (e.g. unchanged count); proceed.
+          break;
+        }
+      }
+
+      const summary = readRiwayatSummary();
+      if (!summary) {
+        post({
+          type: 'riwayatResult',
+          id: reqId,
+          ok: false,
+          error: 'Could not read Riwayat count. Scroll down to Riwayat Pendaftaran Peserta and tap Refresh.',
+        });
+        return;
+      }
+      lastRiwayatSig = summary.date + ':' + summary.total + ':' + summary.konseling;
+      post({
+        type: 'riwayatCount',
+        date: summary.date,
+        total: summary.total,
+        konseling: summary.konseling,
+      });
+      post({
+        type: 'riwayatResult',
+        id: reqId,
+        ok: true,
+        date: summary.date,
+        total: summary.total,
+        konseling: summary.konseling,
+      });
+    } catch (e) {
+      post({
+        type: 'riwayatResult',
+        id: reqId,
+        ok: false,
+        error: String((e && e.message) || e || 'Failed to read Riwayat'),
+      });
+    }
   }
 
   // ---- form writes ----
@@ -1078,6 +1433,7 @@ export const ENGINE_SOURCE = `(() => {
           reusedLoaded = false;
           lastLoadedDate = null;
           consecutiveFails = 0;
+          post({ type: 'recordSaved', date: date });
           status('Saved!');
           await waitDelay(delay, 'Saved');
         } catch (e) {
@@ -1125,6 +1481,9 @@ export const ENGINE_SOURCE = `(() => {
       status('PAUSED');
     },
     __announce: () => { signalReady(); },
+    checkRiwayat: (reqId, isoDate) => {
+      void checkRiwayatForDate(reqId, isoDate);
+    },
     setHold: (flag) => {
       uiHeld = !!flag;
       if (!uiHeld && lastStatus === 'Waiting (editing)…') lastStatus = null;
@@ -1158,7 +1517,17 @@ export const ENGINE_SOURCE = `(() => {
     },
   };
 
+  installAjaxProbe();
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('click', (ev) => {
+      const t = ev && ev.target;
+      if (t && t.closest && t.closest('.dataTables_paginate')) {
+        scheduleRiwayatSync(250);
+      }
+    }, true);
+  }
   signalReady();
+  scheduleRiwayatSync(1200);
   if (document.readyState === 'loading') {
     const announceWhenReady = () => signalReady();
     document.addEventListener('DOMContentLoaded', announceWhenReady);

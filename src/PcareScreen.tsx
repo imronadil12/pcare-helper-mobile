@@ -119,6 +119,7 @@ export function PcareScreen() {
   const [statusText, setStatusText] = useState('PAUSED');
   const [expanded, setExpanded] = useState(false);
   const [queueEditing, setQueueEditing] = useState(false);
+  const [checkingRiwayat, setCheckingRiwayat] = useState(false);
   const [addressFocused, setAddressFocused] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
@@ -126,10 +127,15 @@ export function PcareScreen() {
   const [showAddressBar, setShowAddressBar] = useState(false);
   const [showToolsMenu, setShowToolsMenu] = useState(false);
   const [showLoginSettings, setShowLoginSettings] = useState(false);
+  const riwayatReqIdRef = useRef(0);
+  const riwayatPendingRef = useRef(
+    new Map<number, (result: { ok: boolean; error?: string }) => void>(),
+  );
   const expandedRef = useRef(false);
   const uiBusy =
     (!isTabletLandscape && expanded) ||
     queueEditing ||
+    checkingRiwayat ||
     showToolsMenu ||
     showLoginSettings ||
     addressFocused;
@@ -265,6 +271,20 @@ export function PcareScreen() {
               }),
             );
           break;
+        case 'recordSaved':
+          store.recordSaved(message.date);
+          break;
+        case 'riwayatCount':
+          store.recordRiwayat(message.date, message.total, message.konseling);
+          break;
+        case 'riwayatResult': {
+          const cb = riwayatPendingRef.current.get(message.id);
+          if (cb) {
+            riwayatPendingRef.current.delete(message.id);
+            cb({ ok: message.ok, error: message.error });
+          }
+          break;
+        }
         case 'status':
           statusTextRef.current = message.text;
           lastProgressAtRef.current = Date.now();
@@ -524,6 +544,40 @@ export function PcareScreen() {
   const handleToggleQueue = useCallback(() => {
     setExpanded((value) => !value);
   }, []);
+
+  const handleCheckRiwayat = useCallback(
+    (isoDate?: string): Promise<{ ok: boolean; error?: string }> => {
+      if (!engineReadyRef.current || !isPcareAppUrl(currentUrlRef.current)) {
+        return Promise.resolve({
+          ok: false,
+          error: 'Open Pendaftaran Pasien page first.',
+        });
+      }
+      setCheckingRiwayat(true);
+      return new Promise((resolveCheck) => {
+        const reqId = ++riwayatReqIdRef.current;
+        const finish = (result: { ok: boolean; error?: string }) => {
+          setCheckingRiwayat(false);
+          resolveCheck(result);
+        };
+        const timer = setTimeout(() => {
+          riwayatPendingRef.current.delete(reqId);
+          finish({
+            ok: false,
+            error: 'Riwayat did not respond. Scroll to Riwayat Pendaftaran Peserta and tap Refresh.',
+          });
+        }, 10_000);
+        riwayatPendingRef.current.set(reqId, (result) => {
+          clearTimeout(timer);
+          finish(result);
+        });
+        inject(
+          `window.PCareCore && window.PCareCore.checkRiwayat && window.PCareCore.checkRiwayat(${reqId}, ${JSON.stringify(isoDate ?? null)}); true;`,
+        );
+      });
+    },
+    [inject],
+  );
 
   // Cloudflare Turnstile rejects the login when the WebView claims to be a
   // desktop browser (the spoofed user-agent conflicts with the real WebView
@@ -1136,6 +1190,7 @@ export function PcareScreen() {
               expanded
               onSkip={handleSkip}
               onEditingChange={setQueueEditing}
+              onCheckRiwayat={handleCheckRiwayat}
               variant="side"
             />
           </View>
@@ -1146,6 +1201,7 @@ export function PcareScreen() {
             onToggle={handleToggleQueue}
             onSkip={handleSkip}
             onEditingChange={setQueueEditing}
+            onCheckRiwayat={handleCheckRiwayat}
           />
         )}
       </View>

@@ -1332,4 +1332,116 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.pause();
 }
 
+// 4t. Per-date tracker store + Riwayat Pendaftaran Peserta reader (DataTables + boundary page)
+{
+  // Store persistence across queue completion & clearCompletedHistory
+  store.recordSaved('2026-12-07');
+  store.recordSaved('2026-12-07');
+  assert.equal(store.get().dateHistory['2026-12-07']?.appSaved, 2);
+  store.recordRiwayat('2026-12-07', 543, 515);
+  assert.equal(store.get().dateHistory['2026-12-07']?.riwayatTotal, 543);
+  assert.equal(store.get().dateHistory['2026-12-07']?.riwayatKonseling, 515);
+  // Same total without breakdown preserves prior exact Konseling count
+  store.recordRiwayat('2026-12-07', 543, null);
+  assert.equal(store.get().dateHistory['2026-12-07']?.riwayatKonseling, 515);
+  // Newer total without breakdown clears stale Konseling count
+  store.recordRiwayat('2026-12-07', 550, null);
+  assert.equal(store.get().dateHistory['2026-12-07']?.riwayatTotal, 550);
+  assert.equal(store.get().dateHistory['2026-12-07']?.riwayatKonseling, undefined);
+  store.clearCompletedHistory();
+  assert.equal(store.get().dateHistory['2026-12-07'], undefined);
+
+  // Engine checkRiwayat against PCARE Riwayat DOM (server-side DataTables with Konseling->Imunisasi boundary)
+  let riwayatRefreshed = 0;
+  const dateInput = {
+    id: 'txtTglDaftar',
+    value: '06-12-2026',
+    closest: () => ({ innerText: 'Tanggal Pendaftaran' }),
+    dispatchEvent() {},
+  };
+  const jenisSelect = {
+    value: 'true',
+    selectedIndex: 0,
+    options: [
+      { value: 'true', text: 'Kunjungan Sakit' },
+      { value: 'false', text: 'Kunjungan Sehat' },
+    ],
+    dispatchEvent() {},
+  };
+  // Keep selectedIndex synced when value changes in mock
+  Object.defineProperty(jenisSelect, 'value', {
+    get() { return this.options[this.selectedIndex].value; },
+    set(v) {
+      const idx = this.options.findIndex((o) => o.value === v);
+      if (idx >= 0) this.selectedIndex = idx;
+    },
+  });
+  const infoEl = { innerText: 'Showing 0 to 0 of 0 entries' };
+  const makeRow = (cells) => ({
+    querySelectorAll: (s) => (s === 'td' ? cells.map((t) => ({ innerText: t })) : []),
+  });
+  let tableRows = [];
+  const tableEl = {
+    querySelector: () => null,
+    querySelectorAll: (s) => (s === 'tbody tr' ? tableRows : []),
+  };
+  const refreshBtn = {
+    innerText: 'Refresh',
+    disabled: false,
+    click() {
+      riwayatRefreshed += 1;
+      infoEl.innerText = 'Showing 511 to 525 of 543 entries';
+      tableRows = [
+        makeRow(['514', '0001318993389', 'DWI AGUNG', 'L', '35', 'Konseling', 'Aplikasi']),
+        makeRow(['515', '0001318993762', 'TRISA BELLA', 'P', '14', 'Konseling', 'Aplikasi']),
+        makeRow(['1', '0003565599388', 'FATHIA NUHA', 'P', '3', 'Imunisasi (BCG)', 'Bridging PCare']),
+      ];
+    },
+  };
+  const riwayatContainer = {
+    querySelector(sel) {
+      if (sel.includes('table')) return tableEl;
+      if (sel.includes('.dataTables_info')) return infoEl;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('button')) return [refreshBtn];
+      if (sel.includes('input')) return [dateInput];
+      return [];
+    },
+  };
+  jenisSelect.parentElement = riwayatContainer;
+
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-12-07'],
+      dateGoals: { '2026-12-07': 1 },
+      initialGoals: { '2026-12-07': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    { initialToken: 'tok-valid', fastTimeout: true },
+  );
+  const origQueryAll = h.sandbox.document.querySelectorAll;
+  h.sandbox.document.querySelectorAll = (sel) => {
+    if (sel === 'select') return [jenisSelect];
+    return origQueryAll(sel);
+  };
+
+  h.sandbox.PCareCore.checkRiwayat(77, '2026-12-07');
+  const dl = Date.now() + 4000;
+  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatResult' && m.id === 77)) {
+    await wait(50);
+  }
+  const resultMsg = h.messages.find((m) => m.type === 'riwayatResult' && m.id === 77);
+  assert.ok(resultMsg && resultMsg.ok === true, `Expected ok riwayatResult, got ${JSON.stringify(resultMsg)}`);
+  assert.equal(riwayatRefreshed, 1, 'Must click Riwayat Refresh button');
+  assert.equal(dateInput.value, '07-12-2026', 'Must set Riwayat date input to DD-MM-YYYY');
+  assert.equal(jenisSelect.value, 'false', 'Must select Kunjungan Sehat');
+  assert.equal(resultMsg.date, '2026-12-07');
+  assert.equal(resultMsg.total, 543);
+  assert.equal(resultMsg.konseling, 515, 'Must detect exact Konseling boundary count (515)');
+}
+
 console.log('All verification checks passed!');
