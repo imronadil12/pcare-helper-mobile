@@ -36,6 +36,7 @@ export const ENGINE_SOURCE = `(() => {
   let lastAjaxInfo = '';
   let ajaxSendSeq = 0;
   let ajaxCompleteSeq = 0;
+  let riwayatDrawSeq = 0;
   let lastRiwayatSig = '';
   let riwayatSyncTimer = null;
   let riwayatScanActive = false;
@@ -74,6 +75,13 @@ export const ENGINE_SOURCE = `(() => {
       doc.on('ajaxError', function (_e, xhr, s) {
         ajaxCompleteSeq += 1;
         lastAjaxInfo = shortUrl(s) + '!E' + (xhr ? xhr.status : '?');
+      });
+      doc.on('draw.dt', function (e) {
+        const t = e && e.target;
+        if (!t || t.id === 'example' || (t.closest && t.closest('#example_wrapper'))) {
+          riwayatDrawSeq += 1;
+          scheduleRiwayatSync(250);
+        }
       });
     } catch (e) {}
   }
@@ -248,13 +256,19 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   function pickRiwayatTable(container) {
+    // Live PCARE Riwayat table is #example inside #example_wrapper .dataTables_scrollBody.
+    const direct = document.getElementById('example');
+    if (direct && !isInsideScrollClone(direct)) return direct;
+
     // scrollX:true DataTables put a header-only clone in .dataTables_scrollHead before the real body table.
     const scrollBodyTables = queryAllSafe(container, '.dataTables_scrollBody table');
     const dtScrollBody = scrollBodyTables.find(isRealDataTable);
     if (dtScrollBody) return dtScrollBody;
     if (scrollBodyTables.length) return scrollBodyTables[0];
 
-    const allTables = queryAllSafe(container, 'table').filter((t) => !isInsideScrollClone(t));
+    const allTables = queryAllSafe(container, 'table').filter(
+      (t) => !isInsideScrollClone(t) && t.id !== 'tbKartuLain' && t.id !== 'daftarRujukan_tbl',
+    );
     const dtReal = allTables.find(isRealDataTable);
     if (dtReal) return dtReal;
     const withBody = allTables.find((t) => t.querySelector && t.querySelector('tbody tr'));
@@ -286,16 +300,22 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   function findRiwayatSection() {
-    const selects = queryAllSafe(document, 'select');
-    let jenisSelect = null;
+    let jenisSelect = document.getElementById('kunjSakitRiwayat');
     let sehatOptionVal = null;
-    for (let i = 0; i < selects.length; i++) {
-      const opts = [...(selects[i].options || [])];
+    if (jenisSelect) {
+      const opts = [...(jenisSelect.options || [])];
       const match = opts.find((o) => /kunjungan\\s*sehat/i.test(o.text || o.textContent || ''));
-      if (match) {
-        jenisSelect = selects[i];
-        sehatOptionVal = match.value;
-        break;
+      sehatOptionVal = match ? match.value : '0';
+    } else {
+      const selects = queryAllSafe(document, 'select');
+      for (let i = 0; i < selects.length; i++) {
+        const opts = [...(selects[i].options || [])];
+        const match = opts.find((o) => /kunjungan\\s*sehat/i.test(o.text || o.textContent || ''));
+        if (match) {
+          jenisSelect = selects[i];
+          sehatOptionVal = match.value;
+          break;
+        }
       }
     }
     if (!jenisSelect) return null;
@@ -303,7 +323,8 @@ export const ENGINE_SOURCE = `(() => {
     let container = jenisSelect.parentElement;
     while (container && container !== document.body && container !== document.documentElement) {
       const hasTable = !!(container.querySelector && container.querySelector('table'));
-      const hasDate = findRiwayatDateInput(container) !== null;
+      const hasDate =
+        !!document.getElementById('bulanRiwayat') || findRiwayatDateInput(container) !== null;
       if (hasTable && hasDate) break;
       container = container.parentElement;
     }
@@ -314,17 +335,23 @@ export const ENGINE_SOURCE = `(() => {
         document;
     }
 
-    const dateInput = findRiwayatDateInput(container);
-    const refreshBtn = queryAllSafe(
-      container,
-      'button, input[type="button"], input[type="submit"], a.btn',
-    ).find((el) =>
-      /^refresh$/i.test(String(el.innerText || el.textContent || el.value || '').trim()),
-    ) || null;
+    const dateInput = document.getElementById('bulanRiwayat') || findRiwayatDateInput(container);
+    const refreshBtn =
+      document.getElementById('cariRiwayat') ||
+      queryAllSafe(
+        container,
+        'button, input[type="button"], input[type="submit"], a.btn',
+      ).find((el) =>
+        /^refresh$/i.test(String(el.innerText || el.textContent || el.value || '').trim()),
+      ) ||
+      null;
     const table = pickRiwayatTable(container);
     const wrapper =
-      (table && table.closest && table.closest('.dataTables_wrapper')) || container;
+      document.getElementById('example_wrapper') ||
+      (table && table.closest && table.closest('.dataTables_wrapper')) ||
+      container;
     const infoEl =
+      document.getElementById('example_info') ||
       (wrapper.querySelector && wrapper.querySelector('.dataTables_info')) ||
       (container.querySelector && container.querySelector('.dataTables_info')) ||
       null;
@@ -656,15 +683,27 @@ export const ENGINE_SOURCE = `(() => {
     return out;
   }
 
-  async function waitRiwayatDraw(sec, prevInfo, startSend, startComplete, baseAjax, shouldAbort) {
+  async function waitRiwayatDraw(
+    sec,
+    prevInfo,
+    startDraw,
+    startSend,
+    startComplete,
+    baseAjax,
+    shouldAbort,
+  ) {
     const scope = sec.wrapper || sec.container;
     const dl = Date.now() + 7000;
     const idleLimit = Date.now() + 1400;
     let sawActivity = false;
     while (Date.now() < dl) {
       if (shouldAbort && shouldAbort()) return false;
-      await sleep(100);
+      await sleep(80);
       if (shouldAbort && shouldAbort()) return false;
+      if (riwayatDrawSeq > startDraw) {
+        await sleep(50);
+        return true;
+      }
       const proc =
         scope.querySelector && scope.querySelector('.dataTables_processing');
       const processingVisible = !!(proc && isVisible(proc));
@@ -706,7 +745,7 @@ export const ENGINE_SOURCE = `(() => {
       if (existingDt) {
         try {
           if (existingDt.kind === 'v10' && existingDt.api && typeof existingDt.api.page === 'function') {
-            existingDt.api.page(pageIndex).draw(false);
+            existingDt.api.page(pageIndex).draw('page');
             return true;
           }
           if (existingDt.kind === 'v9' && existingDt.dt && typeof existingDt.dt.fnPageChange === 'function') {
@@ -757,10 +796,11 @@ export const ENGINE_SOURCE = `(() => {
         ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
         : '';
       const baseAjax = getAjaxActive();
+      const startDraw = riwayatDrawSeq;
       const startSend = ajaxSendSeq;
       const startComplete = ajaxCompleteSeq;
       if (!triggerPage(targetPage, before ? before.page : -1)) return getRiwayatPageMeta(sec);
-      await waitRiwayatDraw(sec, prevInfo, startSend, startComplete, baseAjax, shouldAbort);
+      await waitRiwayatDraw(sec, prevInfo, startDraw, startSend, startComplete, baseAjax, shouldAbort);
       const after = getRiwayatPageMeta(sec);
       if (!after || after.page === targetPage) return after;
       if (before && after.page === before.page) return after;
@@ -927,19 +967,21 @@ export const ENGINE_SOURCE = `(() => {
       ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
       : '';
     const baseAjax = getAjaxActive();
+    const startDraw = riwayatDrawSeq;
     const startSend = ajaxSendSeq;
     const startComplete = ajaxCompleteSeq;
     if (sec.refreshBtn && !isButtonDisabled(sec.refreshBtn)) {
       sec.refreshBtn.click();
     }
 
-    await waitRiwayatDraw(sec, prevInfo, startSend, startComplete, baseAjax, shouldAbort);
+    await waitRiwayatDraw(sec, prevInfo, startDraw, startSend, startComplete, baseAjax, shouldAbort);
     if (shouldAbort && shouldAbort()) return null;
 
+    const freshSec = findRiwayatSection() || sec;
     const summary = readRiwayatSummary();
     if (!summary) return null;
     if (resolveKonseling !== false && summary.konseling === null && summary.total > 0) {
-      const exactKonseling = await locateLastKonselingCount(sec, shouldAbort);
+      const exactKonseling = await locateLastKonselingCount(freshSec, shouldAbort);
       if (shouldAbort && shouldAbort()) return null;
       if (exactKonseling !== null) {
         summary.konseling = exactKonseling;

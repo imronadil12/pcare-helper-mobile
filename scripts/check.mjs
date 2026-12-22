@@ -1890,4 +1890,176 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal(res.konseling, 515, 'Must take latest/highest No. (515) of Poli Konseling, not row count (2)');
 }
 
+// 4y. Exact live PCARE DOM (#bulanRiwayat, #kunjSakitRiwayat, #cariRiwayat, #example_wrapper,
+//     scrollHead isDT=true + rowsInMem=0, #example scrollBody serverSide=true, #tbKartuLain distractor)
+{
+  const allRows = [];
+  for (let i = 1; i <= 3; i++) allRows.push([String(i), '0001', 'HV ' + i, 'P', '30', 'Home-Visit', 'Aplikasi', 'Baru', '']);
+  for (let i = 1; i <= 200; i++) allRows.push([String(i), '0002', 'K ' + i, 'P', '30', 'Konseling', 'Bridging PCare', 'Baru', '']);
+  for (let i = 1; i <= 27; i++) allRows.push([String(i), '0003', 'IM ' + i, 'P', '2', 'Imunisasi (BCG)', 'Bridging PCare', 'Baru', '']);
+  const pageLen = 15;
+  let curPage = 0;
+  let drawHandler = null;
+  let drawCalls = 0;
+
+  const headerCells = ['No', 'No. KARTU', 'NAMA PESERTA', 'KELAMIN', 'USIA', 'POLI/KEGIATAN', 'SUMBER', 'STATUS', 'HAPUS']
+    .map((t) => ({ innerText: t }));
+  const makeRowEl = (cells) => ({
+    querySelector: () => null,
+    querySelectorAll: (s) => (s === 'td' ? cells.map((t) => ({ innerText: t })) : []),
+  });
+
+  const scrollHeadTable = {
+    id: '',
+    closest: (sel) => (sel.includes('.dataTables_scrollHead') ? {} : sel.includes('.dataTables_wrapper') ? exampleWrapper : null),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  let visibleRows = [];
+  const exampleInfo = { id: 'example_info', innerText: '' };
+  const exampleTable = {
+    id: 'example',
+    closest: (sel) => (sel.includes('.dataTables_wrapper') ? exampleWrapper : null),
+    querySelector: (sel) => (sel === 'tbody tr' ? visibleRows[0] ?? null : null),
+    querySelectorAll(sel) {
+      if (sel.includes('thead')) return headerCells;
+      if (sel === 'tbody tr') return visibleRows;
+      return [];
+    },
+  };
+  const renderPage = (p) => {
+    curPage = p;
+    const start = p * pageLen;
+    const slice = allRows.slice(start, start + pageLen);
+    visibleRows = slice.map(makeRowEl);
+    exampleInfo.innerText = `Showing ${start + 1} to ${start + slice.length} of ${allRows.length} entries`;
+    if (drawHandler) drawHandler({ target: exampleTable });
+  };
+  renderPage(0);
+
+  const tbKartuLain = {
+    id: 'tbKartuLain',
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const exampleWrapper = {
+    id: 'example_wrapper',
+    querySelector(sel) {
+      if (sel.includes('.dataTables_info')) return exampleInfo;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('.dataTables_scrollHead')) return headerCells;
+      if (sel.includes('.dataTables_scrollBody table')) return [exampleTable];
+      return [];
+    },
+  };
+  const bulanRiwayat = { id: 'bulanRiwayat', value: '01-12-2026', dispatchEvent() {} };
+  const kunjSakitRiwayat = {
+    id: 'kunjSakitRiwayat',
+    selectedIndex: 1,
+    options: [
+      { value: '0,1', text: 'Semua' },
+      { value: '1', text: 'Kunjungan Sakit' },
+      { value: '0', text: 'Kunjungan Sehat' },
+    ],
+    dispatchEvent() {},
+    parentElement: {
+      querySelector: (sel) => (sel === 'table' ? scrollHeadTable : null),
+      querySelectorAll: (sel) => (sel === 'table' ? [scrollHeadTable, exampleTable, tbKartuLain] : []),
+    },
+  };
+  Object.defineProperty(kunjSakitRiwayat, 'value', {
+    get() { return this.options[this.selectedIndex].value; },
+    set(v) {
+      const idx = this.options.findIndex((o) => o.value === v);
+      if (idx >= 0) this.selectedIndex = idx;
+    },
+  });
+  const cariRiwayat = {
+    id: 'cariRiwayat',
+    innerText: 'Refresh',
+    disabled: false,
+    click() { renderPage(0); },
+  };
+
+  const h = createEngineHarness(
+    { tanggal: [], dateGoals: {}, initialGoals: {}, paused: true, delayMs: 20, skipped: [] },
+    { initialToken: 'tok-valid', fastTimeout: true },
+  );
+  const dtApi = {
+    page: Object.assign(
+      (nextPage) => ({
+        draw() {
+          drawCalls += 1;
+          renderPage(nextPage);
+        },
+      }),
+      {
+        info: () => ({
+          page: curPage,
+          pages: Math.ceil(allRows.length / pageLen),
+          start: curPage * pageLen,
+          end: Math.min(allRows.length, (curPage + 1) * pageLen),
+          length: pageLen,
+          recordsTotal: allRows.length,
+        }),
+      },
+    ),
+    rows: () => ({
+      data: () => ({ toArray: () => allRows.slice(curPage * pageLen, (curPage + 1) * pageLen) }),
+    }),
+  };
+  const fakeJq = (el) => {
+    if (el === h.sandbox.document) {
+      return {
+        on(evt, fn) {
+          if (evt === 'draw.dt') drawHandler = fn;
+        },
+      };
+    }
+    if (el === scrollHeadTable) {
+      // Exact live PCARE quirk: scrollHead reports isDT=true with rowsInMem=0 and no page.info!
+      return { DataTable: () => ({ rows: () => ({ data: () => ({ toArray: () => [] }) }) }) };
+    }
+    if (el === exampleTable) return { DataTable: () => dtApi };
+    if (el === tbKartuLain) return { DataTable: () => ({ page: { info: () => ({ recordsTotal: 0 }) } }) };
+    return { trigger() {}, datepicker() {} };
+  };
+  fakeJq.active = 0;
+  fakeJq.fn = {
+    dataTable: {
+      isDataTable: (el) => el === scrollHeadTable || el === exampleTable || el === tbKartuLain,
+    },
+  };
+  h.sandbox.jQuery = fakeJq;
+  h.sandbox.$ = fakeJq;
+  const origGetById = h.sandbox.document.getElementById;
+  h.sandbox.document.getElementById = (id) => {
+    if (id === 'bulanRiwayat') return bulanRiwayat;
+    if (id === 'kunjSakitRiwayat') return kunjSakitRiwayat;
+    if (id === 'cariRiwayat') return cariRiwayat;
+    if (id === 'example') return exampleTable;
+    if (id === 'example_wrapper') return exampleWrapper;
+    if (id === 'example_info') return exampleInfo;
+    return origGetById(id);
+  };
+  // Re-run probe installation against our fakeJq document so draw.dt binds.
+  h.sandbox.__pcareAjaxProbe = false;
+
+  h.sandbox.PCareCore.checkRiwayat(103, '2026-12-08');
+  const dl = Date.now() + 4000;
+  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatResult' && m.id === 103)) {
+    await wait(40);
+  }
+  const res = h.messages.find((m) => m.type === 'riwayatResult' && m.id === 103);
+  assert.ok(res && res.ok === true, `Expected ok live-DOM result, got ${JSON.stringify(res)}`);
+  assert.equal(bulanRiwayat.value, '08-12-2026');
+  assert.equal(kunjSakitRiwayat.value, '0');
+  assert.equal(res.total, 230);
+  assert.equal(res.konseling, 200, 'Must read exact latest Konseling No. (200) from #example');
+  assert.ok(drawCalls <= 3, `Expected <= 3 page jumps, got ${drawCalls}`);
+}
+
 console.log('All verification checks passed!');

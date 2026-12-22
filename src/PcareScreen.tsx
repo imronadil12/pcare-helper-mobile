@@ -55,7 +55,7 @@ import { getPastDateKeys } from './utils/date';
 import { normalizeUrl } from './utils/url';
 
 const RIWAYAT_AUTO_DAYS = 30;
-const RIWAYAT_STALE_MS = 15 * 60 * 1000;
+const RIWAYAT_STALE_MS = 5 * 60 * 1000;
 
 const APP_VERSION = appConfig.expo.version;
 const APP_BUILD = appConfig.expo.android.versionCode;
