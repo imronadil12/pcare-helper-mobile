@@ -60,6 +60,16 @@ type EngineMessageBase =
       konseling?: number | null;
       error?: string;
     }
+  | { type: 'riwayatScanProgress'; id: number; done: number; total: number; date: string }
+  | {
+      type: 'riwayatScanDone';
+      id: number;
+      ok: boolean;
+      scanned: number;
+      cancelled?: boolean;
+      noSection?: boolean;
+      error?: string;
+    }
   | { type: 'status'; text: string }
   | { type: 'loginStatus'; text: string }
   | { type: 'engineReady' }

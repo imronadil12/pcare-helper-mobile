@@ -34,14 +34,19 @@ export const ENGINE_SOURCE = `(() => {
   let abortReason = null;
   let uiHeld = false;
   let lastAjaxInfo = '';
+  let ajaxSendSeq = 0;
+  let ajaxCompleteSeq = 0;
   let lastRiwayatSig = '';
   let riwayatSyncTimer = null;
+  let riwayatScanActive = false;
+  let riwayatScanCancelled = false;
 
   function scheduleRiwayatSync(delayMs) {
+    if (riwayatScanActive) return;
     if (riwayatSyncTimer) clearTimeout(riwayatSyncTimer);
     riwayatSyncTimer = setTimeout(() => {
       riwayatSyncTimer = null;
-      reportCurrentRiwayat();
+      if (!riwayatScanActive) reportCurrentRiwayat();
     }, delayMs || 350);
   }
 
@@ -57,12 +62,19 @@ export const ENGINE_SOURCE = `(() => {
         const parts = raw.split('/').filter(Boolean);
         return parts.length ? parts[parts.length - 1].slice(0, 14) : 'xhr';
       };
-      doc.on('ajaxSend', function (_e, _xhr, s) { lastAjaxInfo = shortUrl(s) + ':...'; });
+      doc.on('ajaxSend', function (_e, _xhr, s) {
+        ajaxSendSeq += 1;
+        lastAjaxInfo = shortUrl(s) + ':...';
+      });
       doc.on('ajaxComplete', function (_e, xhr, s) {
+        ajaxCompleteSeq += 1;
         lastAjaxInfo = shortUrl(s) + ':' + (xhr ? xhr.status : '?');
         scheduleRiwayatSync(350);
       });
-      doc.on('ajaxError', function (_e, xhr, s) { lastAjaxInfo = shortUrl(s) + '!E' + (xhr ? xhr.status : '?'); });
+      doc.on('ajaxError', function (_e, xhr, s) {
+        ajaxCompleteSeq += 1;
+        lastAjaxInfo = shortUrl(s) + '!E' + (xhr ? xhr.status : '?');
+      });
     } catch (e) {}
   }
 
@@ -430,6 +442,76 @@ export const ENGINE_SOURCE = `(() => {
     return summary;
   }
 
+  async function fetchSingleRiwayat(sec, isoDate, shouldAbort) {
+    const jq = window.jQuery || window.$;
+    if (isoDate && sec.dateInput) {
+      const formatted = formatTanggal(isoDate);
+      sec.dateInput.value = formatted;
+      if (jq && typeof jq === 'function') {
+        try {
+          const $inp = jq(sec.dateInput);
+          if (typeof $inp.datepicker === 'function') $inp.datepicker('update', formatted);
+          $inp.trigger('change');
+        } catch (e) {
+          sec.dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+      } else {
+        sec.dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+    if (sec.sehatOptionVal !== null && sec.jenisSelect.value !== sec.sehatOptionVal) {
+      sec.jenisSelect.value = sec.sehatOptionVal;
+      if (jq && typeof jq === 'function') {
+        try { jq(sec.jenisSelect).trigger('change'); } catch (e) {}
+      } else {
+        sec.jenisSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+
+    const prevInfo = sec.infoEl
+      ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
+      : '';
+    const baseAjax = getAjaxActive();
+    const startSend = ajaxSendSeq;
+    const startComplete = ajaxCompleteSeq;
+    if (sec.refreshBtn && !isButtonDisabled(sec.refreshBtn)) {
+      sec.refreshBtn.click();
+    }
+
+    const dl = Date.now() + 7000;
+    const idleLimit = Date.now() + 1400;
+    let sawActivity = false;
+    while (Date.now() < dl) {
+      if (shouldAbort && shouldAbort()) return null;
+      await sleep(100);
+      if (shouldAbort && shouldAbort()) return null;
+      const proc =
+        sec.container.querySelector && sec.container.querySelector('.dataTables_processing');
+      const processingVisible = !!(proc && isVisible(proc));
+      const ajaxBusy = getAjaxActive() > baseAjax;
+      const curInfo = sec.infoEl
+        ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
+        : '';
+      if (
+        processingVisible ||
+        ajaxBusy ||
+        ajaxSendSeq > startSend ||
+        ajaxCompleteSeq > startComplete ||
+        (curInfo && curInfo !== prevInfo)
+      ) {
+        sawActivity = true;
+      }
+      if (sawActivity && !processingVisible && !ajaxBusy && (ajaxCompleteSeq > startComplete || curInfo !== prevInfo || Date.now() >= idleLimit)) {
+        await sleep(120);
+        break;
+      }
+      if (!sawActivity && Date.now() >= idleLimit) {
+        break;
+      }
+    }
+    return readRiwayatSummary();
+  }
+
   async function checkRiwayatForDate(reqId, isoDate) {
     try {
       const sec = findRiwayatSection();
@@ -442,65 +524,7 @@ export const ENGINE_SOURCE = `(() => {
         });
         return;
       }
-      const jq = window.jQuery || window.$;
-      if (isoDate && sec.dateInput) {
-        const formatted = formatTanggal(isoDate);
-        sec.dateInput.value = formatted;
-        if (jq && typeof jq === 'function') {
-          try {
-            const $inp = jq(sec.dateInput);
-            if (typeof $inp.datepicker === 'function') $inp.datepicker('update', formatted);
-            $inp.trigger('change');
-          } catch (e) {
-            sec.dateInput.dispatchEvent(new Event('change', { bubbles: true }));
-          }
-        } else {
-          sec.dateInput.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-      }
-      if (sec.sehatOptionVal !== null && sec.jenisSelect.value !== sec.sehatOptionVal) {
-        sec.jenisSelect.value = sec.sehatOptionVal;
-        if (jq && typeof jq === 'function') {
-          try { jq(sec.jenisSelect).trigger('change'); } catch (e) {}
-        } else {
-          sec.jenisSelect.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-      }
-
-      const prevInfo = sec.infoEl
-        ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
-        : '';
-      const baseAjax = getAjaxActive();
-      if (sec.refreshBtn && !isButtonDisabled(sec.refreshBtn)) {
-        sec.refreshBtn.click();
-      }
-
-      // Wait for DataTables processing / AJAX response to settle.
-      const dl = Date.now() + 7000;
-      let sawActivity = false;
-      while (Date.now() < dl) {
-        await sleep(150);
-        const proc =
-          sec.container.querySelector && sec.container.querySelector('.dataTables_processing');
-        const processingVisible = !!(proc && isVisible(proc));
-        const ajaxBusy = getAjaxActive() > baseAjax;
-        const curInfo = sec.infoEl
-          ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
-          : '';
-        if (processingVisible || ajaxBusy || (curInfo && curInfo !== prevInfo)) {
-          sawActivity = true;
-        }
-        if (sawActivity && !processingVisible && !ajaxBusy) {
-          await sleep(250);
-          break;
-        }
-        if (!sawActivity && Date.now() > dl - 5200) {
-          // Table may already have the same info text (e.g. unchanged count); proceed.
-          break;
-        }
-      }
-
-      const summary = readRiwayatSummary();
+      const summary = await fetchSingleRiwayat(sec, isoDate, null);
       if (!summary) {
         post({
           type: 'riwayatResult',
@@ -532,6 +556,75 @@ export const ENGINE_SOURCE = `(() => {
         ok: false,
         error: String((e && e.message) || e || 'Failed to read Riwayat'),
       });
+    }
+  }
+
+  async function scanRiwayatDates(reqId, isoDates) {
+    if (riwayatScanActive) {
+      post({ type: 'riwayatScanDone', id: reqId, ok: false, scanned: 0, error: 'Scan already running.' });
+      return;
+    }
+    const list = Array.isArray(isoDates) ? isoDates.filter((d) => typeof d === 'string') : [];
+    const sec = findRiwayatSection();
+    if (!sec || !sec.dateInput || !sec.refreshBtn) {
+      post({ type: 'riwayatScanDone', id: reqId, ok: false, scanned: 0, noSection: true });
+      return;
+    }
+    riwayatScanActive = true;
+    riwayatScanCancelled = false;
+    const origDateValue = String(sec.dateInput.value || '').trim();
+    let scanned = 0;
+    try {
+      for (let i = 0; i < list.length; i++) {
+        if (riwayatScanCancelled || running) {
+          post({ type: 'riwayatScanDone', id: reqId, ok: false, scanned: scanned, cancelled: true });
+          return;
+        }
+        const curSec = findRiwayatSection();
+        if (!curSec || !curSec.dateInput) {
+          post({ type: 'riwayatScanDone', id: reqId, ok: false, scanned: scanned, noSection: true });
+          return;
+        }
+        const iso = list[i];
+        post({ type: 'riwayatScanProgress', id: reqId, done: i + 1, total: list.length, date: iso });
+        const summary = await fetchSingleRiwayat(curSec, iso, () => riwayatScanCancelled || running);
+        if (riwayatScanCancelled || running) {
+          post({ type: 'riwayatScanDone', id: reqId, ok: false, scanned: scanned, cancelled: true });
+          return;
+        }
+        if (summary) {
+          scanned += 1;
+          lastRiwayatSig = summary.date + ':' + summary.total + ':' + summary.konseling;
+          post({
+            type: 'riwayatCount',
+            date: summary.date,
+            total: summary.total,
+            konseling: summary.konseling,
+          });
+        }
+        if (i + 1 < list.length) {
+          await sleep(180);
+        }
+      }
+      // Restore the originally shown Riwayat date after finishing the batch scan.
+      const endSec = findRiwayatSection();
+      if (endSec && endSec.dateInput && origDateValue && endSec.dateInput.value !== origDateValue) {
+        const origIso = parsePcareDateToIso(origDateValue);
+        if (origIso && !riwayatScanCancelled && !running) {
+          await fetchSingleRiwayat(endSec, origIso, () => riwayatScanCancelled || running);
+        }
+      }
+      post({ type: 'riwayatScanDone', id: reqId, ok: true, scanned: scanned });
+    } catch (e) {
+      post({
+        type: 'riwayatScanDone',
+        id: reqId,
+        ok: false,
+        scanned: scanned,
+        error: String((e && e.message) || e || 'Riwayat scan failed'),
+      });
+    } finally {
+      riwayatScanActive = false;
     }
   }
 
@@ -1466,6 +1559,7 @@ export const ENGINE_SOURCE = `(() => {
 
   window.PCareCore = {
     start: () => {
+      riwayatScanCancelled = true;
       abortReason = null;
       lastStatus = null;
       consecutiveFails = 0;
@@ -1483,6 +1577,12 @@ export const ENGINE_SOURCE = `(() => {
     __announce: () => { signalReady(); },
     checkRiwayat: (reqId, isoDate) => {
       void checkRiwayatForDate(reqId, isoDate);
+    },
+    scanRiwayatDates: (reqId, isoDates) => {
+      void scanRiwayatDates(reqId, isoDates);
+    },
+    cancelRiwayatScan: () => {
+      riwayatScanCancelled = true;
     },
     setHold: (flag) => {
       uiHeld = !!flag;

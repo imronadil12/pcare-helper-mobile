@@ -135,3 +135,16 @@ export function expandDateRange(
   }
   return null;
 }
+
+/** Returns local `YYYY-MM-DD` keys for `days` days back from `from` (inclusive, newest first). */
+export function getPastDateKeys(days = 30, from = new Date()): string[] {
+  const count = Math.max(1, Math.trunc(days));
+  const y = from.getFullYear();
+  const m = from.getMonth();
+  const d = from.getDate();
+  const out: string[] = [];
+  for (let offset = 0; offset < count; offset++) {
+    out.push(toDateKey(new Date(y, m, d - offset)));
+  }
+  return out;
+}

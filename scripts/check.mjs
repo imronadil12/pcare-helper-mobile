@@ -56,7 +56,7 @@ const { ENGINE_INJECTION } = await import('../src/engine.ts');
 const { formatDelaySeconds, parseDelaySecondsToMs, store } = await import(
   '../src/store.ts'
 );
-const { buildMonthGrid, expandDateRange, selectCalendarDate } = await import(
+const { buildMonthGrid, expandDateRange, getPastDateKeys, selectCalendarDate } = await import(
   '../src/utils/date.ts'
 );
 const { normalizeUrl } = await import('../src/utils/url.ts');
@@ -1442,6 +1442,101 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal(resultMsg.date, '2026-12-07');
   assert.equal(resultMsg.total, 543);
   assert.equal(resultMsg.konseling, 515, 'Must detect exact Konseling boundary count (515)');
+}
+
+// 4u. getPastDateKeys(30) + scanRiwayatDates batch scan & cancel
+{
+  const past30 = getPastDateKeys(30, new Date(2026, 2, 15)); // 2026-03-15 -> crosses Feb 28
+  assert.equal(past30.length, 30);
+  assert.equal(past30[0], '2026-03-15');
+  assert.equal(past30[14], '2026-03-01');
+  assert.equal(past30[15], '2026-02-28');
+  assert.equal(past30[29], '2026-02-14');
+
+  const countsByDate = {
+    '23-12-2026': 0,
+    '22-12-2026': 120,
+    '21-12-2026': 543,
+  };
+  const dateInput = {
+    id: 'txtTglDaftar',
+    value: '07-12-2026',
+    closest: () => ({ innerText: 'Tanggal Pendaftaran' }),
+    dispatchEvent() {},
+  };
+  const jenisSelect = {
+    selectedIndex: 1,
+    options: [
+      { value: 'true', text: 'Kunjungan Sakit' },
+      { value: 'false', text: 'Kunjungan Sehat' },
+    ],
+    dispatchEvent() {},
+  };
+  Object.defineProperty(jenisSelect, 'value', {
+    get() { return this.options[this.selectedIndex].value; },
+    set(v) {
+      const idx = this.options.findIndex((o) => o.value === v);
+      if (idx >= 0) this.selectedIndex = idx;
+    },
+  });
+  const infoEl = { innerText: 'Showing 0 to 0 of 0 entries' };
+  const tableEl = {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const refreshBtn = {
+    innerText: 'Refresh',
+    disabled: false,
+    click() {
+      const n = countsByDate[dateInput.value] ?? 0;
+      infoEl.innerText = n === 0 ? 'Showing 0 to 0 of 0 entries' : `Showing 1 to 15 of ${n} entries`;
+    },
+  };
+  const riwayatContainer = {
+    querySelector(sel) {
+      if (sel.includes('table')) return tableEl;
+      if (sel.includes('.dataTables_info')) return infoEl;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('button')) return [refreshBtn];
+      if (sel.includes('input')) return [dateInput];
+      return [];
+    },
+  };
+  jenisSelect.parentElement = riwayatContainer;
+
+  const h = createEngineHarness(
+    {
+      tanggal: [],
+      dateGoals: {},
+      initialGoals: {},
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    { initialToken: 'tok-valid', fastTimeout: true },
+  );
+  const origQueryAll = h.sandbox.document.querySelectorAll;
+  h.sandbox.document.querySelectorAll = (sel) => {
+    if (sel === 'select') return [jenisSelect];
+    return origQueryAll(sel);
+  };
+
+  h.sandbox.PCareCore.scanRiwayatDates(88, ['2026-12-23', '2026-12-22', '2026-12-21']);
+  const dl = Date.now() + 5000;
+  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatScanDone' && m.id === 88)) {
+    await wait(50);
+  }
+  const doneMsg = h.messages.find((m) => m.type === 'riwayatScanDone' && m.id === 88);
+  assert.ok(doneMsg && doneMsg.ok === true && doneMsg.scanned === 3, `Expected 3 scanned, got ${JSON.stringify(doneMsg)}`);
+  const reported = new Map(
+    h.messages.filter((m) => m.type === 'riwayatCount').map((m) => [m.date, m.total]),
+  );
+  assert.equal(reported.get('2026-12-23'), 0);
+  assert.equal(reported.get('2026-12-22'), 120);
+  assert.equal(reported.get('2026-12-21'), 543);
+  assert.equal(dateInput.value, '07-12-2026', 'Must restore original Riwayat date after scan completes');
 }
 
 console.log('All verification checks passed!');

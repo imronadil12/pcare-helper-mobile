@@ -51,7 +51,11 @@ import {
 import { store } from './store';
 import { colors, fonts, heroCard, radii, spacing } from './theme';
 import { EngineMessage } from './types';
+import { getPastDateKeys } from './utils/date';
 import { normalizeUrl } from './utils/url';
+
+const RIWAYAT_AUTO_DAYS = 30;
+const RIWAYAT_STALE_MS = 15 * 60 * 1000;
 
 const APP_VERSION = appConfig.expo.version;
 const APP_BUILD = appConfig.expo.android.versionCode;
@@ -120,6 +124,7 @@ export function PcareScreen() {
   const [expanded, setExpanded] = useState(false);
   const [queueEditing, setQueueEditing] = useState(false);
   const [checkingRiwayat, setCheckingRiwayat] = useState(false);
+  const [riwayatScan, setRiwayatScan] = useState<{ done: number; total: number } | null>(null);
   const [addressFocused, setAddressFocused] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
@@ -128,6 +133,8 @@ export function PcareScreen() {
   const [showToolsMenu, setShowToolsMenu] = useState(false);
   const [showLoginSettings, setShowLoginSettings] = useState(false);
   const riwayatReqIdRef = useRef(0);
+  const riwayatScanIdRef = useRef(0);
+  const autoScannedRiwayatRef = useRef(false);
   const riwayatPendingRef = useRef(
     new Map<number, (result: { ok: boolean; error?: string }) => void>(),
   );
@@ -177,6 +184,7 @@ export function PcareScreen() {
     bridgeConfirmedRef.current = false;
     engineReadyRef.current = false;
     setEngineReady(false);
+    setRiwayatScan(null);
     clearInjectTimers();
   }, [clearInjectTimers]);
 
@@ -285,6 +293,19 @@ export function PcareScreen() {
           }
           break;
         }
+        case 'riwayatScanProgress':
+          if (message.id === riwayatScanIdRef.current) {
+            setRiwayatScan({ done: message.done, total: message.total });
+          }
+          break;
+        case 'riwayatScanDone':
+          if (message.id === riwayatScanIdRef.current) {
+            setRiwayatScan(null);
+            if (!message.noSection && (message.ok || message.scanned > 0)) {
+              autoScannedRiwayatRef.current = true;
+            }
+          }
+          break;
         case 'status':
           statusTextRef.current = message.text;
           lastProgressAtRef.current = Date.now();
@@ -485,6 +506,8 @@ export function PcareScreen() {
 
   const handleStart = useCallback(() => {
     Keyboard.dismiss();
+    riwayatScanIdRef.current += 1;
+    setRiwayatScan(null);
     void store.set('paused', 'false');
     autoReloadCountRef.current = 0;
     lastProgressAtRef.current = Date.now();
@@ -578,6 +601,63 @@ export function PcareScreen() {
     },
     [inject],
   );
+
+  const startRiwayatScan = useCallback(
+    (forceAll: boolean): { ok: boolean; error?: string } => {
+      if (!engineReadyRef.current || !isPcareAppUrl(currentUrlRef.current)) {
+        return { ok: false, error: 'Open Pendaftaran Pasien page first.' };
+      }
+      if (!store.get().paused) {
+        return { ok: false, error: 'Pause automation first to scan 30 days.' };
+      }
+      const now = Date.now();
+      const history = store.get().dateHistory;
+      const allDays = getPastDateKeys(RIWAYAT_AUTO_DAYS);
+      const targets = forceAll
+        ? allDays
+        : allDays.filter((iso) => {
+            const rec = history[iso];
+            return !rec?.riwayatAt || now - rec.riwayatAt > RIWAYAT_STALE_MS;
+          });
+      if (targets.length === 0) {
+        autoScannedRiwayatRef.current = true;
+        return { ok: true };
+      }
+      const scanId = ++riwayatScanIdRef.current;
+      setRiwayatScan({ done: 0, total: targets.length });
+      inject(
+        `window.PCareCore && window.PCareCore.scanRiwayatDates && window.PCareCore.scanRiwayatDates(${scanId}, ${JSON.stringify(targets)}); true;`,
+      );
+      return { ok: true };
+    },
+    [inject],
+  );
+
+  const handleScanLast30Days = useCallback(
+    () => startRiwayatScan(true),
+    [startRiwayatScan],
+  );
+
+  const handleCancelRiwayatScan = useCallback(() => {
+    riwayatScanIdRef.current += 1;
+    setRiwayatScan(null);
+    inject(
+      'window.PCareCore && window.PCareCore.cancelRiwayatScan && window.PCareCore.cancelRiwayatScan(); true;',
+    );
+  }, [inject]);
+
+  // Automatically fetch the last 30 days from Riwayat once paused on Pendaftaran Pasien.
+  useEffect(() => {
+    if (!engineReady || !state.paused || autoScannedRiwayatRef.current) return undefined;
+    if (!isPcareAppUrl(pageUrl)) return undefined;
+    const timer = setTimeout(() => {
+      if (!engineReadyRef.current || !store.get().paused || autoScannedRiwayatRef.current) {
+        return;
+      }
+      startRiwayatScan(false);
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [engineReady, pageUrl, startRiwayatScan, state.paused]);
 
   // Cloudflare Turnstile rejects the login when the WebView claims to be a
   // desktop browser (the spoofed user-agent conflicts with the real WebView
@@ -1191,6 +1271,9 @@ export function PcareScreen() {
               onSkip={handleSkip}
               onEditingChange={setQueueEditing}
               onCheckRiwayat={handleCheckRiwayat}
+              riwayatScan={riwayatScan}
+              onScanLast30Days={handleScanLast30Days}
+              onCancelRiwayatScan={handleCancelRiwayatScan}
               variant="side"
             />
           </View>
@@ -1202,6 +1285,9 @@ export function PcareScreen() {
             onSkip={handleSkip}
             onEditingChange={setQueueEditing}
             onCheckRiwayat={handleCheckRiwayat}
+            riwayatScan={riwayatScan}
+            onScanLast30Days={handleScanLast30Days}
+            onCancelRiwayatScan={handleCancelRiwayatScan}
           />
         )}
       </View>

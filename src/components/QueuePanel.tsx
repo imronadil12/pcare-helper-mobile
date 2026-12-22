@@ -45,6 +45,9 @@ type Props = {
   onSkip?: () => void;
   onEditingChange?: (editing: boolean) => void;
   onCheckRiwayat?: (isoDate?: string) => Promise<{ ok: boolean; error?: string }>;
+  riwayatScan?: { done: number; total: number } | null;
+  onScanLast30Days?: () => { ok: boolean; error?: string };
+  onCancelRiwayatScan?: () => void;
   variant?: 'bottom' | 'side';
 };
 
@@ -55,6 +58,9 @@ export const QueuePanel = memo(function QueuePanel({
   onSkip,
   onEditingChange,
   onCheckRiwayat,
+  riwayatScan = null,
+  onScanLast30Days,
+  onCancelRiwayatScan,
   variant = 'bottom',
 }: Props) {
   const side = variant === 'side';
@@ -225,6 +231,9 @@ export const QueuePanel = memo(function QueuePanel({
           state={state}
           selectedDate={startDate}
           onCheckRiwayat={onCheckRiwayat}
+          riwayatScan={riwayatScan}
+          onScanLast30Days={onScanLast30Days}
+          onCancelRiwayatScan={onCancelRiwayatScan}
         />
         <PaceCard
           state={state}
@@ -739,25 +748,48 @@ function InputTrackerCard({
   state,
   selectedDate,
   onCheckRiwayat,
+  riwayatScan,
+  onScanLast30Days,
+  onCancelRiwayatScan,
 }: {
   state: PcareState;
   selectedDate: string | null;
   onCheckRiwayat?: (isoDate?: string) => Promise<{ ok: boolean; error?: string }>;
+  riwayatScan?: { done: number; total: number } | null;
+  onScanLast30Days?: () => { ok: boolean; error?: string };
+  onCancelRiwayatScan?: () => void;
 }) {
   const [checkingKey, setCheckingKey] = useState<string | null>(null);
+  const [showZeroDays, setShowZeroDays] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const queuedSet = new Set(state.tanggal);
-  const trackedDates = Array.from(
+  const allDates = Array.from(
     new Set([...state.tanggal, ...Object.keys(state.dateHistory)]),
   ).sort((a, b) => b.localeCompare(a));
+
+  const isNonEmpty = (date: string) => {
+    if (queuedSet.has(date)) return true;
+    const rec = state.dateHistory[date];
+    return Boolean(rec && ((rec.riwayatKonseling ?? rec.riwayatTotal ?? 0) > 0 || rec.appSaved > 0));
+  };
+
+  const activeDates = allDates.filter(isNonEmpty);
+  const zeroDatesCount = allDates.length - activeDates.length;
+  const visibleDates = showZeroDays ? allDates : activeDates;
+  const grandTotal = activeDates.reduce((sum, date) => {
+    const rec = state.dateHistory[date];
+    return sum + (rec?.riwayatKonseling ?? rec?.riwayatTotal ?? rec?.appSaved ?? 0);
+  }, 0);
 
   const hasCompletedHistory = Object.keys(state.dateHistory).some(
     (date) => !queuedSet.has(date),
   );
+  const scanning = Boolean(riwayatScan);
+  const busy = checkingKey !== null || scanning;
 
   const runCheck = async (isoDate?: string) => {
-    if (!onCheckRiwayat || checkingKey !== null) return;
+    if (!onCheckRiwayat || busy) return;
     const key = isoDate ?? '__current__';
     setCheckingKey(key);
     setError(null);
@@ -768,19 +800,28 @@ function InputTrackerCard({
     }
   };
 
-  const defaultCheckDate = selectedDate ?? state.tanggal[0] ?? undefined;
+  const runScan30 = () => {
+    if (!onScanLast30Days || busy) return;
+    setError(null);
+    const res = onScanLast30Days();
+    if (!res.ok) {
+      setError(res.error ?? 'Could not scan last 30 days.');
+    }
+  };
 
   return (
     <View style={styles.trackerCard}>
       <View style={styles.trackerHeader}>
         <View style={styles.trackerTitleGroup}>
           <Text style={styles.sectionLabel}>Input by date</Text>
-          {trackedDates.length > 0 ? (
-            <Text style={styles.sectionCount}>{trackedDates.length}</Text>
+          {grandTotal > 0 ? (
+            <View style={styles.trackerTotalPill}>
+              <Text style={styles.trackerTotalPillText}>{grandTotal}</Text>
+            </View>
           ) : null}
         </View>
         <View style={styles.trackerHeaderActions}>
-          {hasCompletedHistory ? (
+          {hasCompletedHistory && !scanning ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Clear completed date history"
@@ -794,23 +835,51 @@ function InputTrackerCard({
               <Text style={styles.trackerGhostBtnText}>Clear</Text>
             </Pressable>
           ) : null}
-          {onCheckRiwayat ? (
+          {scanning ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Confirm Kunjungan Sehat count from PCARE Riwayat"
-              disabled={checkingKey !== null}
-              onPress={() => void runCheck(defaultCheckDate)}
+              accessibilityLabel="Stop 30-day Riwayat sync"
+              onPress={onCancelRiwayatScan}
               hitSlop={4}
               style={({ pressed }) => [
                 styles.trackerSyncBtn,
-                checkingKey !== null && styles.skipPillDisabled,
-                pressed && checkingKey === null && styles.pressedSoft,
+                pressed && styles.pressedSoft,
               ]}
             >
               <Text style={styles.trackerSyncBtnText}>
-                {checkingKey === (defaultCheckDate ?? '__current__')
-                  ? 'Checking…'
-                  : '↻ Riwayat'}
+                {`Sync ${riwayatScan!.done}/${riwayatScan!.total} · Stop`}
+              </Text>
+            </Pressable>
+          ) : onScanLast30Days ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Fetch last 30 days from PCARE Riwayat"
+              disabled={busy}
+              onPress={runScan30}
+              hitSlop={4}
+              style={({ pressed }) => [
+                styles.trackerSyncBtn,
+                busy && styles.skipPillDisabled,
+                pressed && !busy && styles.pressedSoft,
+              ]}
+            >
+              <Text style={styles.trackerSyncBtnText}>↻ 30d</Text>
+            </Pressable>
+          ) : onCheckRiwayat ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Confirm Kunjungan Sehat count from PCARE Riwayat"
+              disabled={busy}
+              onPress={() => void runCheck(selectedDate ?? state.tanggal[0] ?? undefined)}
+              hitSlop={4}
+              style={({ pressed }) => [
+                styles.trackerSyncBtn,
+                busy && styles.skipPillDisabled,
+                pressed && !busy && styles.pressedSoft,
+              ]}
+            >
+              <Text style={styles.trackerSyncBtnText}>
+                {checkingKey ? 'Checking…' : '↻ Riwayat'}
               </Text>
             </Pressable>
           ) : null}
@@ -827,13 +896,16 @@ function InputTrackerCard({
         </Text>
       ) : null}
 
-      {trackedDates.length === 0 ? (
+      {visibleDates.length === 0 ? (
         <Text style={styles.trackerEmpty}>
-          Saved counts per date appear here automatically. Tap ↻ Riwayat on
-          Pendaftaran Pasien to confirm Kunjungan Sehat from PCARE.
+          {scanning
+            ? `Checking last ${riwayatScan!.total} days from PCARE Riwayat (${riwayatScan!.done}/${riwayatScan!.total})…`
+            : zeroDatesCount > 0
+              ? `Checked ${zeroDatesCount} ${zeroDatesCount === 1 ? 'day' : 'days'} — no Kunjungan Sehat entries found yet.`
+              : 'Automatically fetches the last 30 days once Pendaftaran Pasien opens (or tap ↻ 30d).'}
         </Text>
       ) : (
-        trackedDates.map((date) => {
+        visibleDates.map((date) => {
           const rec = state.dateHistory[date];
           const appSaved = rec?.appSaved ?? 0;
           const riwayatTotal = rec?.riwayatTotal;
@@ -876,13 +948,13 @@ function InputTrackerCard({
                 <View
                   style={[
                     styles.trackerCountBadge,
-                    isConfirmed && styles.trackerCountBadgeConfirmed,
+                    isConfirmed && primaryCount > 0 && styles.trackerCountBadgeConfirmed,
                   ]}
                 >
                   <Text
                     style={[
                       styles.trackerCountText,
-                      isConfirmed && styles.trackerCountTextConfirmed,
+                      isConfirmed && primaryCount > 0 && styles.trackerCountTextConfirmed,
                     ]}
                   >
                     {primaryCount}
@@ -892,13 +964,13 @@ function InputTrackerCard({
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`Confirm ${formatDisplayDate(date)} from PCARE Riwayat`}
-                    disabled={checkingKey !== null}
+                    disabled={busy}
                     onPress={() => void runCheck(date)}
                     hitSlop={4}
                     style={({ pressed }) => [
                       styles.trackerRowSync,
-                      checkingKey !== null && styles.skipPillDisabled,
-                      pressed && checkingKey === null && styles.pressedSoft,
+                      busy && styles.skipPillDisabled,
+                      pressed && !busy && styles.pressedSoft,
                     ]}
                   >
                     <Text style={styles.trackerRowSyncText}>
@@ -911,6 +983,23 @@ function InputTrackerCard({
           );
         })
       )}
+
+      {zeroDatesCount > 0 ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setShowZeroDays((v) => !v)}
+          style={({ pressed }) => [
+            styles.trackerFooterToggle,
+            pressed && styles.pressedSoft,
+          ]}
+        >
+          <Text style={styles.trackerFooterToggleText}>
+            {showZeroDays
+              ? `Hide ${zeroDatesCount} empty ${zeroDatesCount === 1 ? 'day' : 'days'}`
+              : `Show ${zeroDatesCount} empty ${zeroDatesCount === 1 ? 'day' : 'days'}`}
+          </Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
@@ -1615,6 +1704,32 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
+  },
+  trackerTotalPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: radii.pill,
+    backgroundColor: colors.tealSoft,
+    borderWidth: 1,
+    borderColor: colors.primary,
+  },
+  trackerTotalPillText: {
+    fontFamily: fonts.mono,
+    fontSize: 11,
+    color: colors.tealDeep,
+  },
+  trackerFooterToggle: {
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.lg,
+    borderTopWidth: 1,
+    borderTopColor: colors.divider,
+    alignItems: 'center',
+  },
+  trackerFooterToggleText: {
+    fontFamily: fonts.sans,
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.muted,
   },
   trackerHeaderActions: {
     flexDirection: 'row',
