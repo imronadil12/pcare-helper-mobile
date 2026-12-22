@@ -643,6 +643,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
           state.tanggal.push('2026-08-17');
           state.dateGoals['2026-08-17'] = 5;
           state.initialGoals['2026-08-17'] = 5;
+          h.turnstileInput.value = 'solved-tok-4d';
           radio.disabled = false;
         }
         if (msg.type === 'status' && msg.text === 'Saved!') {
@@ -726,6 +727,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     {
       onMessage(msg, { radio }) {
         if (msg.type === 'status' && msg.text === 'Solve the human check…') {
+          h.turnstileInput.value = 'solved-tok-4g';
           radio.disabled = false;
         }
         if (
@@ -1137,6 +1139,43 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.pause();
   await wait(300);
   assert.equal(h.statuses.at(-1), 'PAUSED');
+}
+
+// 4p. If Turnstile resets after search completes, wait for new token before clicking Simpan
+{
+  let tokenAtSave = '';
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'tok-1',
+      onSearchClick({ radio, turnstileInput }) {
+        // Search succeeds and immediately resets Turnstile (empty token while re-verifying).
+        radio.disabled = false;
+        turnstileInput.value = '';
+        setTimeout(() => { turnstileInput.value = 'tok-2-fresh'; }, 450);
+      },
+      onSaveClick({ alerts }) {
+        tokenAtSave = h.turnstileInput.value;
+        alerts.push({ innerText: 'Data Pendaftaran Berhasil disimpan.', remove() { alerts.length = 0; } });
+      },
+    },
+  );
+  h.sandbox.PCareCore.start();
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline && h.state.tanggal.length > 0) {
+    await wait(50);
+  }
+  assert.equal(tokenAtSave, 'tok-2-fresh', 'Must wait for post-search Turnstile reset to finish before clicking Simpan');
+  assert.equal(h.getSaveClicks(), 1);
+  assert.equal(h.state.tanggal.length, 0);
+  h.sandbox.PCareCore.pause();
 }
 
 console.log('All verification checks passed!');

@@ -30,6 +30,25 @@ export const ENGINE_SOURCE = `(() => {
   let pendingNumber = null;
   let reusedLoaded = false;
   let abortReason = null;
+  let lastAjaxInfo = '';
+
+  function installAjaxProbe() {
+    const jq = window.jQuery || window.$;
+    if (!jq || typeof jq !== 'function' || window.__pcareAjaxProbe) return;
+    try {
+      window.__pcareAjaxProbe = true;
+      const doc = jq(document);
+      if (!doc || typeof doc.on !== 'function') return;
+      const shortUrl = (s) => {
+        const raw = String((s && s.url) || '').split('?')[0];
+        const parts = raw.split('/').filter(Boolean);
+        return parts.length ? parts[parts.length - 1].slice(0, 14) : 'xhr';
+      };
+      doc.on('ajaxSend', function (_e, _xhr, s) { lastAjaxInfo = shortUrl(s) + ':...'; });
+      doc.on('ajaxComplete', function (_e, xhr, s) { lastAjaxInfo = shortUrl(s) + ':' + (xhr ? xhr.status : '?'); });
+      doc.on('ajaxError', function (_e, xhr, s) { lastAjaxInfo = shortUrl(s) + '!E' + (xhr ? xhr.status : '?'); });
+    } catch (e) {}
+  }
 
   /** Sleeps in short slices so Pause/Skip interrupt immediately, updating 1s countdowns. */
   async function waitDelay(ms, label) {
@@ -627,6 +646,25 @@ export const ENGINE_SOURCE = `(() => {
     return SAVE_OK_RE.test(text) && !/TIDAK|GAGAL|ERROR/i.test(text);
   }
 
+  /** Waits if Turnstile/CAPTCHA reset after search so Simpan isn't sent with an empty token. */
+  async function waitCaptchaBeforeSave() {
+    if (!getCaptchaState(null).pending) return 'ok';
+    const startedAt = Date.now();
+    status('Verifying check…');
+    while (true) {
+      if (abortReason) return abortReason;
+      if (!getCaptchaState(null).pending) {
+        // Brief settle for Turnstile's callback to update page state.
+        await sleep(350);
+        return 'ok';
+      }
+      if (Date.now() - startedAt >= 4000) {
+        status('Solve the human check…');
+      }
+      await sleep(200);
+    }
+  }
+
   // ---- success waiter (handles NIK modal + Antrean confirm + alerts/modals concurrently) ----
   async function waitSuccess(btn, preSaveAjax) {
     const dl = Date.now() + 15000;
@@ -699,13 +737,9 @@ export const ENGINE_SOURCE = `(() => {
       return { ok: false, reason: 'Modal: ' + lastOpenModalText };
     }
     const poliVal = ((document.getElementById('poli') || {}).value || '').trim() || '-';
-    const sehatEl = document.querySelector('input[name="kunjSakitF"][value="false"]');
-    const tkpEl = document.getElementById('tkp50') || findPromotifRadio();
-    const sFlag = sehatEl && sehatEl.checked ? '1' : '0';
-    const tFlag = tkpEl && tkpEl.checked ? '1' : '0';
     const aFlag = (preSaveAjax || 0) + '>' + getAjaxActive();
-    const bFlag = btn && isVisible(btn) && !isButtonDisabled(btn) ? '1' : '0';
-    return { ok: false, reason: 'No alert p:' + poliVal + ' s:' + sFlag + ' t:' + tFlag + ' a:' + aFlag + ' b:' + bFlag };
+    const xhrTag = lastAjaxInfo ? ' ' + lastAjaxInfo : '';
+    return { ok: false, reason: 'No alert p:' + poliVal + ' a:' + aFlag + xhrTag };
   }
 
   async function waitForRefresh() {
@@ -721,6 +755,7 @@ export const ENGINE_SOURCE = `(() => {
     if (running) return;
     running = true;
     try {
+      installAjaxProbe();
       clean();
 
       while (running) {
@@ -882,8 +917,20 @@ export const ENGINE_SOURCE = `(() => {
             }
             await waitAjaxDelta(baseAjax, 1500);
           }
+          // Wait if Turnstile reset after search so Simpan always sends a valid token.
+          const preSaveCaptcha = await waitCaptchaBeforeSave();
+          if (preSaveCaptcha === 'paused') {
+            abortReason = null;
+            status('PAUSED');
+            return;
+          }
+          if (preSaveCaptcha === 'skipped') {
+            abortReason = null;
+            continue;
+          }
           // Let form change handlers settle before pressing Simpan.
           await sleep(300);
+          lastAjaxInfo = '';
           const preSaveAjax = getAjaxActive();
           status('Saving…');
           if (typeof btn.focus === 'function') {
