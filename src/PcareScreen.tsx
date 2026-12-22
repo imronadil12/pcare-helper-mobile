@@ -37,6 +37,7 @@ import { LoginSettingsModal } from './components/LoginSettingsModal';
 import { QueuePanel } from './components/QueuePanel';
 import { SketchButton } from './components/SketchButton';
 import { StatusChip } from './components/StatusChip';
+import { WebMockPcareView } from './components/WebMockPcareView';
 import { credentialStore } from './credentials';
 import {
   DESKTOP_USER_AGENT,
@@ -69,6 +70,9 @@ export function PcareScreen() {
 
   // react-native-webview@14 defaults P = undefined, which collapses WebViewProps & P to never.
   const webViewRef = useRef<WebView<unknown>>(null);
+  const isWebDevMock = __DEV__ && Platform.OS === 'web';
+  const webInjectRef = useRef<((javascript: string) => void) | null>(null);
+  const mockCardSeqRef = useRef(0);
   const canGoBackRef = useRef(false);
   const currentUrlRef = useRef(PCARE_URL);
   const seenMessagesRef = useRef<Set<string>>(new Set());
@@ -96,8 +100,12 @@ export function PcareScreen() {
   const addressFocusedRef = useRef(false);
 
   const inject = useCallback((javascript: string) => {
+    if (isWebDevMock) {
+      webInjectRef.current?.(javascript);
+      return;
+    }
     webViewRef.current?.injectJavaScript(javascript);
-  }, []);
+  }, [isWebDevMock]);
 
   const clearInjectTimers = useCallback(() => {
     injectTimersRef.current.forEach(clearTimeout);
@@ -182,6 +190,12 @@ export function PcareScreen() {
             });
           break;
         case 'fetchNumber':
+          if (isWebDevMock) {
+            mockCardSeqRef.current += 1;
+            const fakeCard = `000999${String(mockCardSeqRef.current).padStart(7, '0')}`;
+            setTimeout(() => resolve(message.id, { ok: true, numbers: fakeCard }), 120);
+            break;
+          }
           fetchNextNumber()
             .then((numbers) => resolve(message.id, { ok: true, numbers }))
             .catch((error) =>
@@ -219,7 +233,29 @@ export function PcareScreen() {
           break;
       }
     },
-    [clearInjectTimers, inject, resolve],
+    [clearInjectTimers, inject, isWebDevMock, resolve],
+  );
+
+  const handleWebMockMessage = useCallback(
+    (rawJson: string) => {
+      try {
+        processEngineMessage(JSON.parse(rawJson) as EngineMessage);
+      } catch {
+        return;
+      }
+    },
+    [processEngineMessage],
+  );
+
+  const handleWebMockReady = useCallback(
+    (injectFn: (javascript: string) => void, mockUrl: string) => {
+      webInjectRef.current = injectFn;
+      markEngineNotReady();
+      currentUrlRef.current = mockUrl;
+      setPageUrl(mockUrl);
+      setAddressText(mockUrl);
+    },
+    [markEngineNotReady],
   );
 
   const handleMessage = useCallback(
@@ -434,13 +470,13 @@ export function PcareScreen() {
     setLoadError(false);
     loginScriptReadyRef.current = false;
     markEngineNotReady();
-    if (loadError) {
+    if (loadError || isWebDevMock) {
       setStartUrl(currentUrlRef.current || PCARE_URL);
       setWebViewKey((key) => key + 1);
     } else {
       webViewRef.current?.reload();
     }
-  }, [loadError, markEngineNotReady]);
+  }, [isWebDevMock, loadError, markEngineNotReady]);
 
   const handleBack = useCallback(() => {
     if (!canGoBackRef.current) return;
@@ -746,7 +782,13 @@ export function PcareScreen() {
             </View>
           ) : null}
           <View style={styles.webContainer}>
-            {Platform.OS === 'web' ? (
+            {isWebDevMock ? (
+              <WebMockPcareView
+                key={webViewKey}
+                onMessage={handleWebMockMessage}
+                onReady={handleWebMockReady}
+              />
+            ) : Platform.OS === 'web' ? (
               <View style={styles.errorOverlay}>
                 <View style={styles.errorCard}>
                   <Text style={styles.errorTitle}>Web preview only</Text>

@@ -74,7 +74,10 @@ export const ENGINE_SOURCE = `(() => {
         console.error('postMessage failed', e);
       }
     }
-    if (document.readyState !== 'loading') {
+    if (
+      document.readyState !== 'loading' &&
+      !(window.ReactNativeWebView && window.ReactNativeWebView.__noScheme)
+    ) {
       try {
         window.location.href = 'pcarehelper://msg/' + encodeURIComponent(json);
       } catch (e) {
