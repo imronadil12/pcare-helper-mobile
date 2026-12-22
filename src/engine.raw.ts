@@ -145,7 +145,10 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   function visibleAlerts() {
-    return queryAllSafe(document, '.alert, .notify, .toast, .noty_text, .ui-pnotify-text')
+    return queryAllSafe(
+      document,
+      '.alert, .notify, .toast, .noty_text, .ui-pnotify-text, .ajs-message, .gritter-item, .iziToast-message, .swal-modal, [role="alert"]',
+    )
       .filter(isVisible)
       .map((el) => (el.innerText || el.textContent || '').trim())
       .filter(Boolean);
@@ -307,7 +310,7 @@ export const ENGINE_SOURCE = `(() => {
         if (radio && !radio.disabled && curCard && curCard !== prevCard) return 'ok';
       }
 
-      const alertEls = [...document.querySelectorAll('.alert, .notify')];
+      const alertEls = [...document.querySelectorAll('.alert, .notify')].filter(isVisible);
       let sawNewCaptchaAlert = false;
       const nonCaptchaTexts = [];
       alertEls.forEach((el) => {
@@ -496,20 +499,25 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   function findSimpanButton() {
+    // Prefer a visible copy when responsive templates duplicate the Simpan button ID.
+    const byId = queryAllSafe(document, '[id="btnSimpanPendaftaran"], [id="btnSimpan"]');
+    const visibleById = byId.find(isVisible);
+    if (visibleById) return visibleById;
     const direct = document.getElementById('btnSimpanPendaftaran') || document.getElementById('btnSimpan');
-    if (direct) return direct;
+    if (direct && isVisible(direct)) return direct;
     const txtnokartu = document.getElementById('txtnokartu');
     const scope =
       document.getElementById('insertPendaftaran') ||
       (txtnokartu && txtnokartu.closest ? txtnokartu.closest('form') : null) ||
       document;
-    return queryAllSafe(scope, 'button, input[type="submit"], input[type="button"], a.btn')
+    const visibleByText = queryAllSafe(scope, 'button, input[type="submit"], input[type="button"], a.btn')
       .find((el) => {
         if (!isVisible(el)) return false;
         if (el.closest && el.closest('.modal, .bootbox, .swal2-container')) return false;
         const label = String(el.innerText || el.textContent || el.value || '').trim();
         return /^simpan\\b/i.test(label);
-      }) || null;
+      });
+    return visibleByText || direct || null;
   }
 
   function isButtonDisabled(btn) {
@@ -520,12 +528,17 @@ export const ENGINE_SOURCE = `(() => {
     return false;
   }
 
+  function isAjaxBusy() {
+    const jq = window.jQuery || window.$;
+    return !!(jq && typeof jq.active === 'number' && jq.active > 0);
+  }
+
   async function waitSimpanButton(timeoutMs) {
     const dl = Date.now() + (timeoutMs || 3000);
     while (Date.now() < dl) {
       if (abortReason) return null;
       const btn = findSimpanButton();
-      if (btn && !isButtonDisabled(btn)) return btn;
+      if (btn && !isButtonDisabled(btn) && !isAjaxBusy()) return btn;
       await sleep(50);
     }
     return findSimpanButton();
@@ -745,7 +758,8 @@ export const ENGINE_SOURCE = `(() => {
           if (!opts.promotif) throw new Error('Promotif not selected');
           status('Options ✓');
 
-          [...document.querySelectorAll('.alert, .notify')].forEach((el) => el.remove());
+          // Only clear visible alerts so hidden static alert containers remain in the DOM.
+          [...document.querySelectorAll('.alert, .notify')].filter(isVisible).forEach((el) => el.remove());
           const btn = await waitSimpanButton(3000);
           if (abortReason === 'paused') {
             abortReason = null;
@@ -757,7 +771,20 @@ export const ENGINE_SOURCE = `(() => {
             continue;
           }
           if (!btn || isButtonDisabled(btn)) throw new Error('Simpan button unavailable');
+          // Re-confirm Poli 021 in case an async handler reset it right before Simpan.
+          const poliCheck = document.getElementById('poli');
+          if (poliCheck && !poliCheck.disabled && poliCheck.value !== '021' && poliCheck.querySelector("option[value='021']")) {
+            poliCheck.value = '021';
+            poliCheck.dispatchEvent(new Event('change', { bubbles: true }));
+            if (window.jQuery) {
+              try { window.jQuery(poliCheck).trigger('change'); } catch (e) {}
+            }
+            await sleep(100);
+          }
           status('Saving…');
+          if (typeof btn.focus === 'function') {
+            try { btn.focus(); } catch (e) {}
+          }
           btn.click();
 
           const saveOutcome = await waitSuccess();

@@ -980,4 +980,67 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.pause();
 }
 
+// 4m. Simpan waits for jQuery.active === 0 and focuses/clicks the visible Simpan button
+{
+  let focused = false;
+  let hiddenClicked = false;
+  let visibleClicked = false;
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'valid-tok',
+      onSearchClick({ radio }) {
+        radio.disabled = false;
+      },
+      onPoliChange() {
+        h.sandbox.jQuery.active = 1;
+        setTimeout(() => { h.sandbox.jQuery.active = 0; }, 120);
+      },
+    },
+  );
+  const jq = () => ({ trigger() {} });
+  jq.active = 0;
+  h.sandbox.jQuery = jq;
+  const hiddenBtn = {
+    id: 'btnSimpanPendaftaran',
+    disabled: false,
+    style: { display: 'none' },
+    click() { hiddenClicked = true; },
+  };
+  const visibleBtn = {
+    id: 'btnSimpanPendaftaran',
+    disabled: false,
+    focus() { focused = true; },
+    click() {
+      assert.equal(jq.active, 0, 'Must not click Simpan while jQuery AJAX is active');
+      visibleClicked = true;
+      h.alerts.push({ innerText: 'Berhasil disimpan', remove() { h.alerts.length = 0; } });
+    },
+  };
+  h.elements.btnSimpanPendaftaran = hiddenBtn;
+  const origQsa = h.sandbox.document.querySelectorAll;
+  h.sandbox.document.querySelectorAll = (sel) => {
+    if (sel.includes('btnSimpanPendaftaran')) return [hiddenBtn, visibleBtn];
+    return origQsa(sel);
+  };
+
+  h.sandbox.PCareCore.start();
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline && h.state.tanggal.length > 0) {
+    await wait(50);
+  }
+  assert.equal(hiddenClicked, false, 'Must skip hidden responsive duplicate Simpan button');
+  assert.equal(visibleClicked, true, 'Must click visible Simpan button after AJAX finishes');
+  assert.equal(focused, true, 'Must focus Simpan button before click');
+  assert.equal(h.state.tanggal.length, 0);
+  h.sandbox.PCareCore.pause();
+}
+
 console.log('All verification checks passed!');
