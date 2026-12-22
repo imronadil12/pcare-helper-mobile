@@ -1539,4 +1539,158 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal(dateInput.value, '07-12-2026', 'Must restore original Riwayat date after scan completes');
 }
 
+// 4v. Server-side paginated Riwayat: locate very last page of Poli Konseling in O(groups) jumps
+{
+  function buildDataset(groups) {
+    const rows = [];
+    for (const [poli, count] of groups) {
+      for (let i = 1; i <= count; i++) {
+        rows.push([String(i), '000131700000' + i, 'PESERTA ' + i, 'P', '30', poli, 'Aplikasi']);
+      }
+    }
+    return rows;
+  }
+
+  async function runServerSideRiwayatTest(groups, expectedKonseling, maxJumps) {
+    const allRows = buildDataset(groups);
+    const pageLen = 15;
+    let curPage = 0;
+    let pageJumps = 0;
+
+    const makeRowEl = (cells) => ({
+      querySelector: () => null,
+      querySelectorAll: (s) => (s === 'td' ? cells.map((t) => ({ innerText: t })) : []),
+    });
+    const headerCells = ['No', 'No. KARTU', 'NAMA PESERTA', 'KELAMIN', 'USIA', 'POLI/KEGIATAN', 'SUMBER']
+      .map((t) => ({ innerText: t }));
+
+    const dateInput = {
+      id: 'txtTglDaftar',
+      value: '07-12-2026',
+      closest: () => ({ innerText: 'Tanggal Pendaftaran' }),
+      dispatchEvent() {},
+    };
+    const jenisSelect = {
+      selectedIndex: 1,
+      options: [
+        { value: 'true', text: 'Kunjungan Sakit' },
+        { value: 'false', text: 'Kunjungan Sehat' },
+      ],
+      dispatchEvent() {},
+    };
+    Object.defineProperty(jenisSelect, 'value', {
+      get() { return this.options[this.selectedIndex].value; },
+      set(v) {
+        const idx = this.options.findIndex((o) => o.value === v);
+        if (idx >= 0) this.selectedIndex = idx;
+      },
+    });
+    const infoEl = { innerText: '' };
+    let visibleRows = [];
+    const renderPage = (p) => {
+      curPage = p;
+      const start = p * pageLen;
+      const slice = allRows.slice(start, start + pageLen);
+      visibleRows = slice.map(makeRowEl);
+      infoEl.innerText =
+        allRows.length === 0
+          ? 'Showing 0 to 0 of 0 entries'
+          : `Showing ${start + 1} to ${start + slice.length} of ${allRows.length} entries`;
+    };
+    renderPage(0);
+
+    const tableEl = {
+      querySelector: () => null,
+      querySelectorAll(sel) {
+        if (sel.includes('thead')) return headerCells;
+        if (sel === 'tbody tr') return visibleRows;
+        return [];
+      },
+    };
+    const refreshBtn = {
+      innerText: 'Refresh',
+      disabled: false,
+      click() { renderPage(0); },
+    };
+    const riwayatContainer = {
+      querySelector(sel) {
+        if (sel.includes('table')) return tableEl;
+        if (sel.includes('.dataTables_info')) return infoEl;
+        return null;
+      },
+      querySelectorAll(sel) {
+        if (sel.includes('button')) return [refreshBtn];
+        if (sel.includes('input')) return [dateInput];
+        return [];
+      },
+    };
+    jenisSelect.parentElement = riwayatContainer;
+
+    const h = createEngineHarness(
+      { tanggal: [], dateGoals: {}, initialGoals: {}, paused: true, delayMs: 20, skipped: [] },
+      { initialToken: 'tok-valid', fastTimeout: true },
+    );
+    const dtApi = {
+      page: Object.assign(
+        (nextPage) => ({
+          draw() {
+            pageJumps += 1;
+            renderPage(nextPage);
+          },
+        }),
+        {
+          info: () => ({
+            page: curPage,
+            pages: Math.ceil(allRows.length / pageLen),
+            start: curPage * pageLen,
+            end: Math.min(allRows.length, (curPage + 1) * pageLen),
+            length: pageLen,
+            recordsTotal: allRows.length,
+          }),
+        },
+      ),
+      rows: () => ({
+        data: () => ({
+          // Server-side DataTables: only current page's rows are in memory!
+          toArray: () => allRows.slice(curPage * pageLen, (curPage + 1) * pageLen),
+        }),
+      }),
+    };
+    const fakeJq = (el) => {
+      if (el === tableEl) return { DataTable: () => dtApi };
+      return { on() {}, trigger() {}, datepicker() {} };
+    };
+    fakeJq.active = 0;
+    fakeJq.fn = { dataTable: { isDataTable: (el) => el === tableEl } };
+    h.sandbox.jQuery = fakeJq;
+    h.sandbox.$ = fakeJq;
+
+    const origQueryAll = h.sandbox.document.querySelectorAll;
+    h.sandbox.document.querySelectorAll = (sel) => {
+      if (sel === 'select') return [jenisSelect];
+      return origQueryAll(sel);
+    };
+
+    h.sandbox.PCareCore.checkRiwayat(99, '2026-12-07');
+    const dl = Date.now() + 5000;
+    while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatResult' && m.id === 99)) {
+      await wait(40);
+    }
+    const res = h.messages.find((m) => m.type === 'riwayatResult' && m.id === 99);
+    assert.ok(res && res.ok === true, `Expected ok result, got ${JSON.stringify(res)}`);
+    assert.equal(res.total, allRows.length);
+    assert.equal(res.konseling, expectedKonseling, `Expected Konseling=${expectedKonseling}, got ${res.konseling}`);
+    assert.ok(pageJumps <= maxJumps, `Expected <= ${maxJumps} page jumps, took ${pageJumps}`);
+  }
+
+  // Exact live screenshot layout: 6 other + 515 Konseling + 22 Imunisasi = 543 entries (37 pages) -> 2 jumps!
+  await runServerSideRiwayatTest([['Edukasi', 6], ['Konseling', 515], ['Imunisasi (BCG)', 22]], 515, 3);
+  // Konseling ends on exact last row of a page (page 34 -> 510), Imunisasi starts at row 0 of page 35
+  await runServerSideRiwayatTest([['Konseling', 510], ['Imunisasi (BCG)', 33]], 510, 4);
+  // All Konseling (300 entries across 20 pages) -> 1 jump to last page!
+  await runServerSideRiwayatTest([['Konseling', 300]], 300, 1);
+  // Zero Konseling across multiple non-Konseling Poli groups (60 entries, 4 pages) -> 2 jumps!
+  await runServerSideRiwayatTest([['Imunisasi (BCG)', 30], ['Senam', 30]], 0, 3);
+}
+
 console.log('All verification checks passed!');

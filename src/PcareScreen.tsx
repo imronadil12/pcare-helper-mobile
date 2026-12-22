@@ -589,7 +589,7 @@ export function PcareScreen() {
             ok: false,
             error: 'Riwayat did not respond. Scroll to Riwayat Pendaftaran Peserta and tap Refresh.',
           });
-        }, 10_000);
+        }, 25_000);
         riwayatPendingRef.current.set(reqId, (result) => {
           clearTimeout(timer);
           finish(result);

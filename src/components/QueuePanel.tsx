@@ -667,9 +667,12 @@ function QueueLedger({
             {(() => {
               const rec = state.dateHistory[activeDate];
               if (!rec || rec.riwayatTotal === undefined) return '';
-              return rec.riwayatKonseling !== undefined && rec.riwayatKonseling !== rec.riwayatTotal
-                ? ` · Riwayat: ${rec.riwayatKonseling} Konseling (${rec.riwayatTotal} Sehat)`
-                : ` · Riwayat Sehat: ${rec.riwayatTotal}`;
+              if (rec.riwayatKonseling !== undefined) {
+                return rec.riwayatKonseling !== rec.riwayatTotal
+                  ? ` · Konseling: ${rec.riwayatKonseling} (${rec.riwayatTotal} Sehat)`
+                  : ` · Konseling: ${rec.riwayatKonseling}`;
+              }
+              return ` · Riwayat Sehat: ${rec.riwayatTotal}`;
             })()}
           </Text>
         </View>
@@ -917,10 +920,14 @@ function InputTrackerCard({
 
           let detail = '';
           if (isConfirmed) {
-            detail =
-              riwayatKonseling !== undefined && riwayatKonseling !== riwayatTotal
-                ? `Riwayat: ${riwayatKonseling} Konseling · ${riwayatTotal} Sehat`
-                : `Riwayat Sehat: ${riwayatTotal}`;
+            if (riwayatKonseling !== undefined) {
+              detail =
+                riwayatKonseling !== riwayatTotal
+                  ? `Konseling: ${riwayatKonseling} · Total Sehat: ${riwayatTotal}`
+                  : `Konseling: ${riwayatKonseling}`;
+            } else {
+              detail = `Total Sehat: ${riwayatTotal}`;
+            }
             if (appSaved > 0) detail += ` · App: ${appSaved}`;
           } else if (appSaved > 0) {
             detail = `Saved by app · tap ↻ to confirm`;

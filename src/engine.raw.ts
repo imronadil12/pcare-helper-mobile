@@ -442,7 +442,367 @@ export const ENGINE_SOURCE = `(() => {
     return summary;
   }
 
-  async function fetchSingleRiwayat(sec, isoDate, shouldAbort) {
+  function getRiwayatPageMeta(sec) {
+    const jq = window.jQuery || window.$;
+    if (jq && sec.table && typeof jq === 'function') {
+      try {
+        const $t = jq(sec.table);
+        if (
+          jq.fn &&
+          jq.fn.dataTable &&
+          typeof jq.fn.dataTable.isDataTable === 'function' &&
+          jq.fn.dataTable.isDataTable(sec.table)
+        ) {
+          const api = $t.DataTable();
+          if (api && typeof api.page === 'function' && typeof api.page.info === 'function') {
+            const info = api.page.info();
+            if (info && typeof info.recordsTotal === 'number') {
+              const len = info.length > 0 ? info.length : 15;
+              const pages = info.pages > 0 ? info.pages : Math.ceil(info.recordsTotal / len);
+              return {
+                page: info.page || 0,
+                pages: pages,
+                start: info.start || 0,
+                end: info.end || 0,
+                length: len,
+                total: info.recordsTotal,
+              };
+            }
+          }
+        } else if (typeof $t.dataTable === 'function') {
+          const dt = $t.dataTable();
+          const s = dt && typeof dt.fnSettings === 'function' ? dt.fnSettings() : null;
+          if (s && typeof s.fnRecordsTotal === 'function') {
+            const total = s.fnRecordsTotal();
+            const len = s._iDisplayLength > 0 ? s._iDisplayLength : 15;
+            const start = s._iDisplayStart || 0;
+            return {
+              page: Math.floor(start / len),
+              pages: Math.ceil(total / len),
+              start: start,
+              end: Math.min(total, start + len),
+              length: len,
+              total: total,
+            };
+          }
+        }
+      } catch (e) {}
+    }
+
+    const infoText = sec.infoEl
+      ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
+      : '';
+    const full =
+      /(?:showing|menampilkan)\\s+([\\d.,]+)\\s+(?:to|sampai)\\s+([\\d.,]+)\\s+(?:of|dari)\\s+([\\d.,]+)/i.exec(
+        infoText,
+      );
+    if (full) {
+      const first1 = Number(full[1].replace(/[.,]/g, ''));
+      const last1 = Number(full[2].replace(/[.,]/g, ''));
+      const total = Number(full[3].replace(/[.,]/g, ''));
+      if (Number.isFinite(total)) {
+        if (total === 0) return { page: 0, pages: 0, start: 0, end: 0, length: 15, total: 0 };
+        const activeBtn =
+          sec.container.querySelector &&
+          sec.container.querySelector('.dataTables_paginate .active, .dataTables_paginate .current');
+        const activePageNum = activeBtn
+          ? Number(String(activeBtn.innerText || activeBtn.textContent || '').replace(/\\D/g, ''))
+          : 0;
+        const start = Math.max(0, first1 - 1);
+        const page = activePageNum > 0 ? activePageNum - 1 : 0;
+        const len =
+          page > 0
+            ? Math.max(1, Math.round(start / page))
+            : last1 < total
+              ? Math.max(1, last1 - first1 + 1)
+              : 15;
+        return {
+          page: page,
+          pages: Math.ceil(total / len),
+          start: start,
+          end: last1,
+          length: len,
+          total: total,
+        };
+      }
+    }
+    return null;
+  }
+
+  function parseRiwayatVisibleRows(sec) {
+    if (!sec.table) return [];
+    const headers = queryAllSafe(sec.table, 'thead th, thead td').map((th) =>
+      String(th.innerText || th.textContent || '').trim(),
+    );
+    let noCol = headers.findIndex((h) => /^no\\.?$/i.test(h));
+    if (noCol < 0) noCol = 0;
+    const poliCol = headers.findIndex((h) => /poli|kegiatan/i.test(h));
+
+    const rows = queryAllSafe(sec.table, 'tbody tr');
+    const out = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].querySelector && rows[i].querySelector('td.dataTables_empty')) continue;
+      const cells = queryAllSafe(rows[i], 'td').map((c) =>
+        String(c.innerText || c.textContent || '').trim(),
+      );
+      if (cells.length < 3) continue;
+      const noNum = Number((cells[noCol] || '').replace(/\\D/g, ''));
+      const poliText =
+        poliCol >= 0 && cells[poliCol] !== undefined
+          ? cells[poliCol]
+          : cells.length > 5
+            ? cells[5]
+            : cells.join(' ');
+      out.push({
+        no: Number.isFinite(noNum) && noNum > 0 ? noNum : null,
+        poli: poliText,
+        isKonseling: /\\bkonseling\\b/i.test(poliText),
+      });
+    }
+    return out;
+  }
+
+  async function waitRiwayatDraw(sec, prevInfo, startSend, startComplete, baseAjax, shouldAbort) {
+    const dl = Date.now() + 7000;
+    const idleLimit = Date.now() + 1400;
+    let sawActivity = false;
+    while (Date.now() < dl) {
+      if (shouldAbort && shouldAbort()) return false;
+      await sleep(100);
+      if (shouldAbort && shouldAbort()) return false;
+      const proc =
+        sec.container.querySelector && sec.container.querySelector('.dataTables_processing');
+      const processingVisible = !!(proc && isVisible(proc));
+      const ajaxBusy = getAjaxActive() > baseAjax;
+      const curInfo = sec.infoEl
+        ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
+        : '';
+      if (
+        processingVisible ||
+        ajaxBusy ||
+        ajaxSendSeq > startSend ||
+        ajaxCompleteSeq > startComplete ||
+        (curInfo && curInfo !== prevInfo)
+      ) {
+        sawActivity = true;
+      }
+      if (
+        sawActivity &&
+        !processingVisible &&
+        !ajaxBusy &&
+        (ajaxCompleteSeq > startComplete || curInfo !== prevInfo || Date.now() >= idleLimit)
+      ) {
+        await sleep(120);
+        return true;
+      }
+      if (!sawActivity && Date.now() >= idleLimit) {
+        return true;
+      }
+    }
+    return true;
+  }
+
+  async function goToRiwayatPage(sec, targetPage, shouldAbort) {
+    const initial = getRiwayatPageMeta(sec);
+    if (initial && initial.page === targetPage) return initial;
+
+    const triggerPage = (pageIndex, curPage) => {
+      const jq = window.jQuery || window.$;
+      if (jq && sec.table && typeof jq === 'function') {
+        try {
+          const $t = jq(sec.table);
+          if (
+            jq.fn &&
+            jq.fn.dataTable &&
+            typeof jq.fn.dataTable.isDataTable === 'function' &&
+            jq.fn.dataTable.isDataTable(sec.table)
+          ) {
+            const api = $t.DataTable();
+            if (api && typeof api.page === 'function') {
+              api.page(pageIndex).draw(false);
+              return true;
+            }
+          } else if (typeof $t.dataTable === 'function') {
+            const dt = $t.dataTable();
+            if (dt && typeof dt.fnPageChange === 'function') {
+              dt.fnPageChange(pageIndex);
+              return true;
+            }
+          }
+        } catch (e) {}
+      }
+      // Fallback: click exact or nearest page button inside .dataTables_paginate.
+      const buttons = queryAllSafe(
+        sec.container,
+        '.dataTables_paginate a, .dataTables_paginate button',
+      );
+      const wantLabel = String(pageIndex + 1);
+      const exact = buttons.find(
+        (b) => String(b.innerText || b.textContent || '').trim() === wantLabel,
+      );
+      if (exact && typeof exact.click === 'function') {
+        exact.click();
+        return true;
+      }
+      let bestBtn = null;
+      let bestDist = Infinity;
+      for (let i = 0; i < buttons.length; i++) {
+        const txt = String(buttons[i].innerText || buttons[i].textContent || '').trim();
+        if (!/^\\d+$/.test(txt)) continue;
+        const idx = Number(txt) - 1;
+        if (idx === curPage) continue;
+        const dist = Math.abs(idx - pageIndex);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestBtn = buttons[i];
+        }
+      }
+      if (bestBtn && typeof bestBtn.click === 'function') {
+        bestBtn.click();
+        return true;
+      }
+      return false;
+    };
+
+    for (let hop = 0; hop < 8; hop++) {
+      if (shouldAbort && shouldAbort()) return null;
+      const before = getRiwayatPageMeta(sec);
+      if (before && before.page === targetPage) return before;
+      const prevInfo = sec.infoEl
+        ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
+        : '';
+      const baseAjax = getAjaxActive();
+      const startSend = ajaxSendSeq;
+      const startComplete = ajaxCompleteSeq;
+      if (!triggerPage(targetPage, before ? before.page : -1)) return getRiwayatPageMeta(sec);
+      await waitRiwayatDraw(sec, prevInfo, startSend, startComplete, baseAjax, shouldAbort);
+      const after = getRiwayatPageMeta(sec);
+      if (!after || after.page === targetPage) return after;
+      if (before && after.page === before.page) return after;
+    }
+    return getRiwayatPageMeta(sec);
+  }
+
+  /**
+   * Finds the exact count of Poli Konseling on a server-side paginated Riwayat table
+   * by jumping backward from the very last page over each non-Konseling Poli group
+   * (using its sequential per-Poli No), then verifying the final Konseling boundary.
+   */
+  async function locateLastKonselingCount(sec, shouldAbort) {
+    const meta0 = getRiwayatPageMeta(sec);
+    if (!meta0) return null;
+    if (meta0.total === 0) return 0;
+
+    const firstPageRows = parseRiwayatVisibleRows(sec);
+    if (meta0.pages <= 1) {
+      let lastNo = 0;
+      let count = 0;
+      for (let i = 0; i < firstPageRows.length; i++) {
+        if (firstPageRows[i].isKonseling) {
+          count += 1;
+          if (firstPageRows[i].no !== null && firstPageRows[i].no > lastNo) {
+            lastNo = firstPageRows[i].no;
+          }
+        }
+      }
+      return lastNo || count;
+    }
+
+    // Fast path: if the already-loaded page ends Konseling before another Poli starts.
+    if (firstPageRows.length > 0) {
+      let lastK0 = -1;
+      for (let i = 0; i < firstPageRows.length; i++) {
+        if (firstPageRows[i].isKonseling) lastK0 = i;
+      }
+      if (lastK0 >= 0 && lastK0 < firstPageRows.length - 1) {
+        return firstPageRows[lastK0].no !== null
+          ? firstPageRows[lastK0].no
+          : meta0.start + lastK0 + 1;
+      }
+    }
+
+    const totalPages = meta0.pages;
+    const pageLen = meta0.length > 0 ? meta0.length : 15;
+    const visited = {};
+    let highestNoKonselingPage = totalPages;
+    let bestKonselingPage = -1;
+    let bestKonselingNo = null;
+    let targetPage = totalPages - 1;
+
+    // Phase 1: Jump backward from the very last page using per-Poli sequential No.
+    for (let step = 0; step < 12; step++) {
+      if (shouldAbort && shouldAbort()) return null;
+      if (targetPage < 0 || targetPage >= totalPages || visited[targetPage]) break;
+      visited[targetPage] = true;
+
+      const meta = await goToRiwayatPage(sec, targetPage, shouldAbort);
+      if (shouldAbort && shouldAbort()) return null;
+      if (!meta || meta.page !== targetPage) break;
+
+      const rows = parseRiwayatVisibleRows(sec);
+      if (!rows.length) break;
+
+      let lastKIdx = -1;
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].isKonseling) lastKIdx = i;
+      }
+
+      if (lastKIdx >= 0) {
+        bestKonselingPage = targetPage;
+        bestKonselingNo =
+          rows[lastKIdx].no !== null ? rows[lastKIdx].no : meta.start + lastKIdx + 1;
+        if (lastKIdx < rows.length - 1 || targetPage + 1 >= highestNoKonselingPage) {
+          return bestKonselingNo;
+        }
+        break;
+      }
+
+      if (targetPage < highestNoKonselingPage) highestNoKonselingPage = targetPage;
+      const firstNo = rows[0].no;
+      const firstEntry1Based = meta.start + 1;
+      if (firstNo !== null && firstNo > 0) {
+        const prevGroupEnd = firstEntry1Based - firstNo;
+        if (prevGroupEnd <= 0) return 0;
+        let nextPage = Math.floor((prevGroupEnd - 1) / pageLen);
+        if (nextPage >= targetPage) nextPage = targetPage - 1;
+        targetPage = nextPage;
+      } else {
+        targetPage -= 1;
+      }
+    }
+
+    // Phase 2: Binary search forward in (bestKonselingPage .. highestNoKonselingPage - 1].
+    if (bestKonselingPage >= 0) {
+      let lo = bestKonselingPage;
+      let hi = highestNoKonselingPage - 1;
+      for (let guard = 0; guard < 8 && lo < hi; guard++) {
+        if (shouldAbort && shouldAbort()) return null;
+        const mid = hi - lo <= 2 ? lo + 1 : Math.floor((lo + hi + 1) / 2);
+        const meta = await goToRiwayatPage(sec, mid, shouldAbort);
+        if (shouldAbort && shouldAbort()) return null;
+        if (!meta || meta.page !== mid) break;
+        const rows = parseRiwayatVisibleRows(sec);
+        let lastKIdx = -1;
+        for (let i = 0; i < rows.length; i++) {
+          if (rows[i].isKonseling) lastKIdx = i;
+        }
+        if (lastKIdx >= 0) {
+          bestKonselingPage = mid;
+          bestKonselingNo =
+            rows[lastKIdx].no !== null ? rows[lastKIdx].no : meta.start + lastKIdx + 1;
+          if (lastKIdx < rows.length - 1) return bestKonselingNo;
+          lo = mid;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      return bestKonselingNo;
+    }
+
+    return null;
+  }
+
+  async function fetchSingleRiwayat(sec, isoDate, shouldAbort, resolveKonseling) {
     const jq = window.jQuery || window.$;
     if (isoDate && sec.dateInput) {
       const formatted = formatTanggal(isoDate);
@@ -478,38 +838,19 @@ export const ENGINE_SOURCE = `(() => {
       sec.refreshBtn.click();
     }
 
-    const dl = Date.now() + 7000;
-    const idleLimit = Date.now() + 1400;
-    let sawActivity = false;
-    while (Date.now() < dl) {
+    await waitRiwayatDraw(sec, prevInfo, startSend, startComplete, baseAjax, shouldAbort);
+    if (shouldAbort && shouldAbort()) return null;
+
+    const summary = readRiwayatSummary();
+    if (!summary) return null;
+    if (resolveKonseling !== false && summary.konseling === null && summary.total > 0) {
+      const exactKonseling = await locateLastKonselingCount(sec, shouldAbort);
       if (shouldAbort && shouldAbort()) return null;
-      await sleep(100);
-      if (shouldAbort && shouldAbort()) return null;
-      const proc =
-        sec.container.querySelector && sec.container.querySelector('.dataTables_processing');
-      const processingVisible = !!(proc && isVisible(proc));
-      const ajaxBusy = getAjaxActive() > baseAjax;
-      const curInfo = sec.infoEl
-        ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
-        : '';
-      if (
-        processingVisible ||
-        ajaxBusy ||
-        ajaxSendSeq > startSend ||
-        ajaxCompleteSeq > startComplete ||
-        (curInfo && curInfo !== prevInfo)
-      ) {
-        sawActivity = true;
-      }
-      if (sawActivity && !processingVisible && !ajaxBusy && (ajaxCompleteSeq > startComplete || curInfo !== prevInfo || Date.now() >= idleLimit)) {
-        await sleep(120);
-        break;
-      }
-      if (!sawActivity && Date.now() >= idleLimit) {
-        break;
+      if (exactKonseling !== null) {
+        summary.konseling = exactKonseling;
       }
     }
-    return readRiwayatSummary();
+    return summary;
   }
 
   async function checkRiwayatForDate(reqId, isoDate) {
@@ -611,7 +952,7 @@ export const ENGINE_SOURCE = `(() => {
       if (endSec && endSec.dateInput && origDateValue && endSec.dateInput.value !== origDateValue) {
         const origIso = parsePcareDateToIso(origDateValue);
         if (origIso && !riwayatScanCancelled && !running) {
-          await fetchSingleRiwayat(endSec, origIso, () => riwayatScanCancelled || running);
+          await fetchSingleRiwayat(endSec, origIso, () => riwayatScanCancelled || running, false);
         }
       }
       post({ type: 'riwayatScanDone', id: reqId, ok: true, scanned: scanned });
