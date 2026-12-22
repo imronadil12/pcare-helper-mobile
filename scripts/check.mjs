@@ -984,7 +984,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.pause();
 }
 
-// 4m. Simpan waits for jQuery.active === 0 and focuses/clicks the visible Simpan button
+// 4m. Hung/background jQuery.active > 0 must NOT block search/options/Simpan,
+//     and Simpan skips hidden responsive duplicates and focuses the visible button.
 {
   let focused = false;
   let hiddenClicked = false;
@@ -1003,14 +1004,11 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       onSearchClick({ radio }) {
         radio.disabled = false;
       },
-      onPoliChange() {
-        h.sandbox.jQuery.active = 1;
-        setTimeout(() => { h.sandbox.jQuery.active = 0; }, 120);
-      },
     },
   );
+  // Simulate a persistent/background jQuery AJAX counter (like PCARE notification polling).
   const jq = () => ({ trigger() {} });
-  jq.active = 0;
+  jq.active = 1;
   h.sandbox.jQuery = jq;
   const hiddenBtn = {
     id: 'btnSimpanPendaftaran',
@@ -1023,7 +1021,6 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     disabled: false,
     focus() { focused = true; },
     click() {
-      assert.equal(jq.active, 0, 'Must not click Simpan while jQuery AJAX is active');
       visibleClicked = true;
       h.alerts.push({ innerText: 'Berhasil disimpan', remove() { h.alerts.length = 0; } });
     },
@@ -1041,7 +1038,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     await wait(50);
   }
   assert.equal(hiddenClicked, false, 'Must skip hidden responsive duplicate Simpan button');
-  assert.equal(visibleClicked, true, 'Must click visible Simpan button after AJAX finishes');
+  assert.equal(visibleClicked, true, 'Must complete even when background jQuery.active > 0');
   assert.equal(focused, true, 'Must focus Simpan button before click');
   assert.equal(h.state.tanggal.length, 0);
   h.sandbox.PCareCore.pause();

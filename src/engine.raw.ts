@@ -304,12 +304,15 @@ export const ENGINE_SOURCE = `(() => {
 
       const captcha = getCaptchaState(rejectedToken);
 
-      if (!captcha.modal && !isAjaxBusy()) {
+      if (!captcha.modal) {
         const found = isParticipantFound(num);
         if (found.ok) return 'ok';
-        const radio = document.querySelector('input[name="kunjSakitF"]');
+        const radios = queryAllSafe(document, 'input[name="kunjSakitF"]');
+        const radioEnabled = radios.length
+          ? radios.some((r) => !r.disabled)
+          : !!(document.querySelector('input[name="kunjSakitF"]') && !document.querySelector('input[name="kunjSakitF"]').disabled);
         const curCard = found.card.replace(/\\D/g, '');
-        if (radio && !radio.disabled && curCard && curCard !== prevCard) return 'ok';
+        if (radioEnabled && curCard && curCard !== prevCard) return 'ok';
       }
 
       const alertEls = [...document.querySelectorAll('.alert, .notify')].filter(isVisible);
@@ -401,11 +404,15 @@ export const ENGINE_SOURCE = `(() => {
     const nameEl = document.getElementById('lblnmpst');
     const card = cardEl ? (cardEl.innerText || cardEl.textContent || cardEl.value || '') : '';
     const name = nameEl ? (nameEl.innerText || nameEl.textContent || nameEl.value || '') : '';
-    const radio = document.querySelector('input[name="kunjSakitF"]');
+    const radios = queryAllSafe(document, 'input[name="kunjSakitF"]');
+    const radioEnabled = radios.length
+      ? radios.some((r) => !r.disabled)
+      : !!(document.querySelector('input[name="kunjSakitF"]') && !document.querySelector('input[name="kunjSakitF"]').disabled);
+    const cardDigits = card.replace(/\\D/g, '');
+    const numDigits = String(num).replace(/\\D/g, '');
+    const cardMatches = !!numDigits && (cardDigits === numDigits || cardDigits.indexOf(numDigits) === 0);
     return {
-      ok: !!radio && !radio.disabled &&
-          card.replace(/\\D/g, '') === String(num).replace(/\\D/g, '') &&
-          name.trim().length > 1 && name.trim() !== '-',
+      ok: radioEnabled && cardMatches && name.trim().length > 1 && name.trim() !== '-',
       card: card.trim(), name: name.trim(),
     };
   }
@@ -500,7 +507,7 @@ export const ENGINE_SOURCE = `(() => {
     while (Date.now() < poliDl) {
       if (abortReason) return out;
       const sel = document.getElementById('poli');
-      if (sel && !sel.disabled && !isAjaxBusy() && sel.querySelector("option[value='021']")) {
+      if (sel && !sel.disabled && sel.querySelector("option[value='021']")) {
         sel.value = '021';
         sel.dispatchEvent(new Event('change', { bubbles: true }));
         if (window.jQuery) {
@@ -565,7 +572,7 @@ export const ENGINE_SOURCE = `(() => {
     while (Date.now() < dl) {
       if (abortReason) return null;
       const btn = findSimpanButton();
-      if (btn && !isButtonDisabled(btn) && !isAjaxBusy()) return btn;
+      if (btn && !isButtonDisabled(btn)) return btn;
       await sleep(50);
     }
     return findSimpanButton();
@@ -766,7 +773,7 @@ export const ENGINE_SOURCE = `(() => {
           const prevCard = ((document.getElementById('lblnokartu') || {}).innerText || '').replace(/\\D/g, '');
           setField('txttanggal', formatTanggal(date));
           setField('txtnokartu', num);
-          const alreadyLoaded = !reusedLoaded && !findCaptchaModal() && !isAjaxBusy() && isParticipantFound(num).ok;
+          const alreadyLoaded = !reusedLoaded && !findCaptchaModal() && isParticipantFound(num).ok;
           let searchResult = 'ok';
           if (alreadyLoaded) {
             // Avoid a redundant #btnCariPeserta reload racing against fastOptions/Simpan on retry.
