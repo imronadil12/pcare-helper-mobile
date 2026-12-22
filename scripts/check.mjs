@@ -1047,4 +1047,57 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.pause();
 }
 
+// 4n. Missing Poli 021 fails cleanly instead of clicking Simpan with empty Poli,
+//     and retry reuses the already-loaded participant without racing a second Search click.
+{
+  let poliReady = false;
+  let saveAttempts = 0;
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'valid-tok',
+      fastTimeout: true,
+      onSearchClick({ radio }) {
+        radio.disabled = false;
+      },
+      onSaveClick({ alerts }) {
+        saveAttempts += 1;
+        alerts.push({ innerText: 'Berhasil disimpan', remove() { alerts.length = 0; } });
+      },
+    },
+  );
+  // First attempt: Poli 021 never loads -> fails with Poli 021 error (never clicks Simpan).
+  // Once that failure fires, enable Poli 021 so retry saves without re-searching.
+  h.elements.poli.querySelector = (s) => (poliReady && s.includes('021') ? {} : null);
+  const origPost = h.sandbox.ReactNativeWebView.postMessage;
+  h.sandbox.ReactNativeWebView.postMessage = (raw) => {
+    const msg = JSON.parse(raw);
+    if (msg.type === 'status' && msg.text.includes('Poli 021 not selected')) {
+      poliReady = true;
+    }
+    origPost(raw);
+  };
+
+  h.sandbox.PCareCore.start();
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline && h.state.tanggal.length > 0) {
+    await wait(50);
+  }
+  assert.ok(
+    h.statuses.some((s) => s.includes('Failed: Poli 021 not selected')),
+    `Expected Poli 021 failure before retry, got: ${JSON.stringify(h.statuses)}`,
+  );
+  assert.equal(h.getSearchClicks(), 1, 'Retry of already-loaded participant must not fire a racing second Search');
+  assert.equal(saveAttempts, 1, 'Should save once Poli 021 loads on retry');
+  assert.equal(h.state.tanggal.length, 0);
+  h.sandbox.PCareCore.pause();
+}
+
 console.log('All verification checks passed!');

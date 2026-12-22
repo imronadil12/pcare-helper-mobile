@@ -28,6 +28,7 @@ export const ENGINE_SOURCE = `(() => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let running = false;
   let pendingNumber = null;
+  let reusedLoaded = false;
   let abortReason = null;
 
   /** Sleeps in short slices so Pause/Skip interrupt immediately, updating 1s countdowns. */
@@ -302,7 +303,7 @@ export const ENGINE_SOURCE = `(() => {
 
       const captcha = getCaptchaState(rejectedToken);
 
-      if (!captcha.modal) {
+      if (!captcha.modal && !isAjaxBusy()) {
         const found = isParticipantFound(num);
         if (found.ok) return 'ok';
         const radio = document.querySelector('input[name="kunjSakitF"]');
@@ -450,7 +451,7 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   async function fastOptions() {
-    const out = { sehat: false, promotif: false };
+    const out = { sehat: false, promotif: false, poli: false };
 
     const sehatDl = Date.now() + 3000;
     while (Date.now() < sehatDl) {
@@ -481,20 +482,26 @@ export const ENGINE_SOURCE = `(() => {
     const pFinal = document.getElementById('tkp50') || findPromotifRadio();
     if (pFinal && !pFinal.checked) forceCheck(pFinal);
 
-    for (let i = 0; i < 40; i++) {
+    const poliDl = Date.now() + 6000;
+    while (Date.now() < poliDl) {
       if (abortReason) return out;
       const sel = document.getElementById('poli');
-      if (sel && !sel.disabled && sel.querySelector("option[value='021']")) {
+      if (sel && !sel.disabled && !isAjaxBusy() && sel.querySelector("option[value='021']")) {
         sel.value = '021';
         sel.dispatchEvent(new Event('change', { bubbles: true }));
         if (window.jQuery) {
           try { window.jQuery(sel).trigger('change'); } catch (e) {}
         }
-        await sleep(10);
-        if (sel.value === '021') return out;
+        await sleep(20);
+        if (sel.value === '021') {
+          out.poli = true;
+          return out;
+        }
       }
       await sleep(50);
     }
+    const selFinal = document.getElementById('poli');
+    out.poli = !!(selFinal && selFinal.value === '021');
     return out;
   }
 
@@ -587,7 +594,7 @@ export const ENGINE_SOURCE = `(() => {
 
   // ---- success waiter (handles NIK modal + Antrean confirm + alerts/modals concurrently) ----
   async function waitSuccess(btn) {
-    const dl = Date.now() + 15000;
+    const dl = Date.now() + 20000;
     let lastNikClick = 0;
     let lastAntreanClick = 0;
     let lastOpenModalText = '';
@@ -654,9 +661,14 @@ export const ENGINE_SOURCE = `(() => {
     if (lastOpenModalText) {
       return { ok: false, reason: 'Modal: ' + lastOpenModalText };
     }
-    const btnId = (btn && (btn.id || btn.tagName)) || 'btn';
-    const poliVal = ((document.getElementById('poli') || {}).value || '').trim();
-    return { ok: false, reason: 'No alert (' + btnId + ', p:' + (poliVal || '-') + ')' };
+    const poliVal = ((document.getElementById('poli') || {}).value || '').trim() || '-';
+    const sehatEl = document.querySelector('input[name="kunjSakitF"][value="false"]');
+    const tkpEl = document.getElementById('tkp50') || findPromotifRadio();
+    const sFlag = sehatEl && sehatEl.checked ? '1' : '0';
+    const tFlag = tkpEl && tkpEl.checked ? '1' : '0';
+    const aFlag = isAjaxBusy() ? '1' : '0';
+    const bFlag = btn && isVisible(btn) && !isButtonDisabled(btn) ? '1' : '0';
+    return { ok: false, reason: 'No alert p:' + poliVal + ' s:' + sFlag + ' t:' + tFlag + ' a:' + aFlag + ' b:' + bFlag };
   }
 
   // ---- main loop ----
@@ -723,18 +735,28 @@ export const ENGINE_SOURCE = `(() => {
 
           status('Fetching…');
           const num = pendingNumber || (await getNum());
+          if (pendingNumber !== num) reusedLoaded = false;
           pendingNumber = num;
           status('Running ' + num);
 
           const prevCard = ((document.getElementById('lblnokartu') || {}).innerText || '').replace(/\\D/g, '');
           setField('txttanggal', formatTanggal(date));
           setField('txtnokartu', num);
-          if (!findCaptchaModal()) {
-            const searchBtn = document.getElementById('btnCariPeserta');
-            if (searchBtn) searchBtn.click();
+          const alreadyLoaded = !reusedLoaded && !findCaptchaModal() && !isAjaxBusy() && isParticipantFound(num).ok;
+          let searchResult = 'ok';
+          if (alreadyLoaded) {
+            // Avoid a redundant #btnCariPeserta reload racing against fastOptions/Simpan on retry.
+            reusedLoaded = true;
+          } else {
+            reusedLoaded = false;
+            if (!findCaptchaModal()) {
+              const wasLoadedSameCard = isParticipantFound(num).ok;
+              const searchBtn = document.getElementById('btnCariPeserta');
+              if (searchBtn) searchBtn.click();
+              if (wasLoadedSameCard) await sleep(250);
+            }
+            searchResult = await waitSearch(num, prevCard);
           }
-
-          const searchResult = await waitSearch(num, prevCard);
           if (searchResult === 'paused') {
             abortReason = null;
             status('PAUSED');
@@ -752,6 +774,7 @@ export const ENGINE_SOURCE = `(() => {
               await set('skipped', JSON.stringify([...latestSkipped, num]));
             }
             pendingNumber = null;
+            reusedLoaded = false;
             status('Skipped blocked ' + num);
             await waitDelay(delay, 'Skipped');
             continue;
@@ -774,6 +797,7 @@ export const ENGINE_SOURCE = `(() => {
             continue;
           }
           if (!opts.promotif) throw new Error('Promotif not selected');
+          if (!opts.poli) throw new Error('Poli 021 not selected');
           status('Options ✓');
 
           // Only clear visible alerts so hidden static alert containers remain in the DOM.
@@ -836,6 +860,7 @@ export const ENGINE_SOURCE = `(() => {
             await saveMap('dateGoals', latestGoals);
           }
           pendingNumber = null;
+          reusedLoaded = false;
           status('Saved!');
           await waitDelay(delay, 'Saved');
         } catch (e) {
@@ -845,7 +870,7 @@ export const ENGINE_SOURCE = `(() => {
             return;
           }
           const reason = String((e && e.message) || e || 'Retry').replace(/\\s+/g, ' ').trim();
-          const shortReason = reason.length > 34 ? reason.slice(0, 33) + '…' : reason;
+          const shortReason = reason.length > 48 ? reason.slice(0, 47) + '…' : reason;
           console.error('Bot Error:', e);
           log('Engine error: ' + reason);
           status('Failed: ' + shortReason);
