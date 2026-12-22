@@ -1693,4 +1693,114 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   await runServerSideRiwayatTest([['Imunisasi (BCG)', 30], ['Senam', 30]], 0, 3);
 }
 
+// 4w. scrollX:true DataTables with header-only .dataTables_scrollHead table before .dataTables_scrollBody
+{
+  let badScrollHeadInit = false;
+  const scrollHeadTable = {
+    closest: (sel) => (sel.includes('.dataTables_scrollHead') ? {} : null),
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const headerCells = ['No', 'No. KARTU', 'NAMA PESERTA', 'KELAMIN', 'USIA', 'POLI/KEGIATAN', 'SUMBER']
+    .map((t) => ({ innerText: t }));
+  const makeRow = (cells) => ({
+    querySelector: () => null,
+    querySelectorAll: (s) => (s === 'td' ? cells.map((t) => ({ innerText: t })) : []),
+  });
+  const bodyRows = [
+    makeRow(['514', '0001318993389', 'DWI AGUNG', 'L', '35', 'Konseling', 'Aplikasi']),
+    makeRow(['515', '0001318993762', 'TRISA BELLA', 'P', '14', 'Konseling', 'Aplikasi']),
+    makeRow(['1', '0003565599388', 'FATHIA NUHA', 'P', '3', 'Imunisasi (BCG)', 'Bridging PCare']),
+  ];
+  const scrollBodyTable = {
+    closest: (sel) => (sel.includes('.dataTables_wrapper') ? riwayatContainer : null),
+    querySelector: (sel) => (sel === 'tbody tr' ? bodyRows[0] : null),
+    querySelectorAll: (sel) => (sel === 'tbody tr' ? bodyRows : []),
+  };
+  const infoEl = { innerText: 'Showing 511 to 525 of 543 entries' };
+  const dateInput = {
+    id: 'txtTglDaftar',
+    value: '07-12-2026',
+    closest: () => ({ innerText: 'Tanggal Pendaftaran' }),
+    dispatchEvent() {},
+  };
+  const jenisSelect = {
+    selectedIndex: 1,
+    options: [
+      { value: 'true', text: 'Kunjungan Sakit' },
+      { value: 'false', text: 'Kunjungan Sehat' },
+    ],
+    dispatchEvent() {},
+  };
+  Object.defineProperty(jenisSelect, 'value', {
+    get() { return this.options[this.selectedIndex].value; },
+    set(v) {
+      const idx = this.options.findIndex((o) => o.value === v);
+      if (idx >= 0) this.selectedIndex = idx;
+    },
+  });
+  const refreshBtn = { innerText: 'Refresh', disabled: false, click() {} };
+  const riwayatContainer = {
+    querySelector(sel) {
+      if (sel === 'table') return scrollHeadTable; // Header clone comes FIRST in DOM!
+      if (sel.includes('.dataTables_info')) return infoEl;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('.dataTables_scrollBody table')) return [scrollBodyTable];
+      if (sel.includes('.dataTables_scrollHead')) return headerCells;
+      if (sel === 'table') return [scrollHeadTable, scrollBodyTable];
+      if (sel.includes('button')) return [refreshBtn];
+      if (sel.includes('input')) return [dateInput];
+      return [];
+    },
+  };
+  jenisSelect.parentElement = riwayatContainer;
+
+  const h = createEngineHarness(
+    { tanggal: [], dateGoals: {}, initialGoals: {}, paused: true, delayMs: 20, skipped: [] },
+    { initialToken: 'tok-valid', fastTimeout: true },
+  );
+  const fakeJq = (el) => {
+    if (el === scrollHeadTable) {
+      return {
+        dataTable() {
+          badScrollHeadInit = true;
+          return { fnSettings: () => ({ fnRecordsTotal: () => 0 }), fnGetData: () => [] };
+        },
+      };
+    }
+    if (el === scrollBodyTable) {
+      return {
+        DataTable: () => ({
+          page: { info: () => ({ page: 34, pages: 37, start: 510, end: 525, length: 15, recordsTotal: 543 }) },
+          rows: () => ({ data: () => ({ toArray: () => bodyRows }) }),
+        }),
+      };
+    }
+    return { on() {}, trigger() {}, datepicker() {} };
+  };
+  fakeJq.active = 0;
+  fakeJq.fn = { dataTable: { isDataTable: (el) => el === scrollBodyTable } };
+  h.sandbox.jQuery = fakeJq;
+  h.sandbox.$ = fakeJq;
+
+  const origQueryAll = h.sandbox.document.querySelectorAll;
+  h.sandbox.document.querySelectorAll = (sel) => {
+    if (sel === 'select') return [jenisSelect];
+    return origQueryAll(sel);
+  };
+
+  h.sandbox.PCareCore.checkRiwayat(101, '2026-12-07');
+  const dl = Date.now() + 4000;
+  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatResult' && m.id === 101)) {
+    await wait(40);
+  }
+  const res = h.messages.find((m) => m.type === 'riwayatResult' && m.id === 101);
+  assert.equal(badScrollHeadInit, false, 'Must NEVER call $().dataTable() on scrollHead clone');
+  assert.ok(res && res.ok === true, `Expected ok result, got ${JSON.stringify(res)}`);
+  assert.equal(res.total, 543, 'Must read 543 from real scrollBody DataTable, not 0 from scrollHead');
+  assert.equal(res.konseling, 515, 'Must read exact Konseling=515 using scrollHead column headers');
+}
+
 console.log('All verification checks passed!');

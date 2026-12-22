@@ -229,6 +229,62 @@ export const ENGINE_SOURCE = `(() => {
     ) || null;
   }
 
+  function isInsideScrollClone(el) {
+    return !!(el && el.closest && el.closest('.dataTables_scrollHead, .dataTables_scrollFoot'));
+  }
+
+  function isRealDataTable(table) {
+    const jq = window.jQuery || window.$;
+    if (!jq || !table || typeof jq !== 'function' || !jq.fn || !jq.fn.dataTable) return false;
+    try {
+      if (typeof jq.fn.dataTable.isDataTable === 'function') {
+        return !!jq.fn.dataTable.isDataTable(table);
+      }
+      if (typeof jq.fn.dataTable.fnIsDataTable === 'function') {
+        return !!jq.fn.dataTable.fnIsDataTable(table);
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function pickRiwayatTable(container) {
+    // scrollX:true DataTables put a header-only clone in .dataTables_scrollHead before the real body table.
+    const scrollBodyTables = queryAllSafe(container, '.dataTables_scrollBody table');
+    const dtScrollBody = scrollBodyTables.find(isRealDataTable);
+    if (dtScrollBody) return dtScrollBody;
+    if (scrollBodyTables.length) return scrollBodyTables[0];
+
+    const allTables = queryAllSafe(container, 'table').filter((t) => !isInsideScrollClone(t));
+    const dtReal = allTables.find(isRealDataTable);
+    if (dtReal) return dtReal;
+    const withBody = allTables.find((t) => t.querySelector && t.querySelector('tbody tr'));
+    return withBody || allTables[0] || (container.querySelector && container.querySelector('table')) || null;
+  }
+
+  /** Safely accesses an already-initialized DataTable without ever constructing a blank one. */
+  function getExistingDataTable(table) {
+    const jq = window.jQuery || window.$;
+    if (!jq || !table || typeof jq !== 'function' || !isRealDataTable(table)) return null;
+    try {
+      const $t = jq(table);
+      if (typeof $t.DataTable === 'function') {
+        return { kind: 'v10', api: $t.DataTable() };
+      }
+      if (typeof $t.dataTable === 'function') {
+        return { kind: 'v9', dt: $t.dataTable({ bRetrieve: true }) };
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function parseInfoTotal(infoText) {
+    if (!infoText) return null;
+    const m = /(?:of|dari)\\s+([\\d.,]+)\\s*(?:entries|entri|data)?/i.exec(infoText);
+    if (!m) return null;
+    const parsed = Number(m[1].replace(/[.,]/g, ''));
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
   function findRiwayatSection() {
     const selects = queryAllSafe(document, 'select');
     let jenisSelect = null;
@@ -265,15 +321,16 @@ export const ENGINE_SOURCE = `(() => {
     ).find((el) =>
       /^refresh$/i.test(String(el.innerText || el.textContent || el.value || '').trim()),
     ) || null;
-    const table =
-      (container.querySelector && container.querySelector('table.dataTable')) ||
-      (container.querySelector && container.querySelector('.dataTables_wrapper table')) ||
-      (container.querySelector && container.querySelector('table')) ||
-      null;
+    const table = pickRiwayatTable(container);
+    const wrapper =
+      (table && table.closest && table.closest('.dataTables_wrapper')) || container;
     const infoEl =
-      (container.querySelector && container.querySelector('.dataTables_info')) || null;
+      (wrapper.querySelector && wrapper.querySelector('.dataTables_info')) ||
+      (container.querySelector && container.querySelector('.dataTables_info')) ||
+      null;
     return {
       container: container,
+      wrapper: wrapper,
       dateInput: dateInput,
       jenisSelect: jenisSelect,
       sehatOptionVal: sehatOptionVal,
@@ -296,30 +353,32 @@ export const ENGINE_SOURCE = `(() => {
     const dateIso = parsePcareDateToIso(sec.dateInput && sec.dateInput.value);
     if (!dateIso) return null;
 
+    const infoText = sec.infoEl
+      ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
+      : '';
+    const infoTotal = parseInfoTotal(infoText);
+
     let total = null;
     let konseling = null;
-    const jq = window.jQuery || window.$;
-    if (jq && sec.table && typeof jq === 'function') {
+    const existingDt = getExistingDataTable(sec.table);
+    if (existingDt) {
       try {
-        const $t = jq(sec.table);
-        if (
-          jq.fn &&
-          jq.fn.dataTable &&
-          typeof jq.fn.dataTable.isDataTable === 'function' &&
-          jq.fn.dataTable.isDataTable(sec.table)
-        ) {
-          const api = $t.DataTable();
-          if (api && typeof api.page === 'function' && typeof api.page.info === 'function') {
+        if (existingDt.kind === 'v10') {
+          const api = existingDt.api;
+          if (api && api.page && typeof api.page.info === 'function') {
             const info = api.page.info();
             if (info && typeof info.recordsTotal === 'number') total = info.recordsTotal;
+          }
+          if (infoTotal !== null && (total === null || infoTotal > total)) {
+            total = infoTotal;
           }
           if (api && typeof api.rows === 'function') {
             const allData = api.rows().data();
             const arr = allData && typeof allData.toArray === 'function' ? allData.toArray() : [];
             if (total === null) total = arr.length;
-            if (total === 0) {
+            if (total === 0 && !(infoTotal > 0)) {
               konseling = 0;
-            } else if (total !== null && arr.length >= total) {
+            } else if (total !== null && total > 0 && arr.length >= total) {
               let kCount = 0;
               for (let i = 0; i < arr.length; i++) {
                 const rowText =
@@ -333,17 +392,17 @@ export const ENGINE_SOURCE = `(() => {
               konseling = kCount;
             }
           }
-        } else if (typeof $t.dataTable === 'function') {
-          const dt = $t.dataTable();
+        } else if (existingDt.kind === 'v9') {
+          const dt = existingDt.dt;
           const settings = dt && typeof dt.fnSettings === 'function' ? dt.fnSettings() : null;
           if (settings && typeof settings.fnRecordsTotal === 'function') {
             total = settings.fnRecordsTotal();
           }
           if (dt && typeof dt.fnGetData === 'function') {
             const arr = dt.fnGetData() || [];
-            if (total === 0) {
+            if (total === 0 && !(infoTotal > 0)) {
               konseling = 0;
-            } else if (total !== null && arr.length >= total) {
+            } else if (total !== null && total > 0 && arr.length >= total) {
               let kCount = 0;
               for (let i = 0; i < arr.length; i++) {
                 const rowText = Array.isArray(arr[i]) ? arr[i].join(' ') : JSON.stringify(arr[i] || '');
@@ -356,15 +415,10 @@ export const ENGINE_SOURCE = `(() => {
       } catch (e) {}
     }
 
-    const infoText = sec.infoEl
-      ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
-      : '';
-    if (total === null && infoText) {
-      const m = /(?:of|dari)\\s+([\\d.,]+)\\s*(?:entries|entri|data)?/i.exec(infoText);
-      if (m) {
-        const parsed = Number(m[1].replace(/[.,]/g, ''));
-        if (Number.isFinite(parsed)) total = parsed;
-      }
+    // Never let a stale/empty/partial DT object override a larger .dataTables_info total.
+    if (infoTotal !== null && (total === null || infoTotal > total)) {
+      total = infoTotal;
+      if (total > 0) konseling = null;
     }
 
     if (total === null && sec.table) {
@@ -376,7 +430,7 @@ export const ENGINE_SOURCE = `(() => {
       } else {
         const bodyRows = queryAllSafe(sec.table, 'tbody tr');
         const hasPaginate = !!(
-          sec.container.querySelector && sec.container.querySelector('.dataTables_paginate')
+          sec.wrapper.querySelector && sec.wrapper.querySelector('.dataTables_paginate')
         );
         if (bodyRows.length > 0 && !hasPaginate) {
           total = bodyRows.length;
@@ -387,35 +441,19 @@ export const ENGINE_SOURCE = `(() => {
     // For server-side paginated tables, also detect exact Konseling total when the
     // visible page shows the end of Konseling (followed by next Poli starting at No=1, or final entry).
     if (konseling === null && sec.table && total !== null && total > 0) {
-      const bodyRows = queryAllSafe(sec.table, 'tbody tr');
+      const visible = parseRiwayatVisibleRows(sec);
       const endRangeMatch = /(?:to|sampai)\\s+([\\d.,]+)\\s+(?:of|dari)\\s+([\\d.,]+)/i.exec(infoText);
       const showingLastOverall = !!(
         endRangeMatch &&
         Number(endRangeMatch[1].replace(/[.,]/g, '')) === total &&
         Number(endRangeMatch[2].replace(/[.,]/g, '')) === total
       );
-      for (let i = 0; i < bodyRows.length; i++) {
-        const cells = queryAllSafe(bodyRows[i], 'td').map((c) =>
-          String(c.innerText || c.textContent || '').trim(),
-        );
-        if (cells.length >= 6 && /\\bkonseling\\b/i.test(cells.join(' '))) {
-          const noVal = Number(cells[0].replace(/\\D/g, ''));
-          const nextRow = bodyRows[i + 1];
-          const nextCells = nextRow
-            ? queryAllSafe(nextRow, 'td').map((c) => String(c.innerText || c.textContent || '').trim())
-            : null;
-          const nextStartsNewGroup = !!(
-            nextCells &&
-            nextCells.length >= 6 &&
-            !/\\bkonseling\\b/i.test(nextCells.join(' ')) &&
-            Number(nextCells[0].replace(/\\D/g, '')) === 1
-          );
-          if (
-            Number.isFinite(noVal) &&
-            noVal > 0 &&
-            (nextStartsNewGroup || (showingLastOverall && i === bodyRows.length - 1))
-          ) {
-            konseling = noVal;
+      for (let i = 0; i < visible.length; i++) {
+        if (visible[i].isKonseling && visible[i].no !== null) {
+          const next = visible[i + 1];
+          const nextStartsNewGroup = !!(next && !next.isKonseling && next.no === 1);
+          if (nextStartsNewGroup || (showingLastOverall && i === visible.length - 1)) {
+            konseling = visible[i].no;
             break;
           }
         }
@@ -443,20 +481,19 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   function getRiwayatPageMeta(sec) {
-    const jq = window.jQuery || window.$;
-    if (jq && sec.table && typeof jq === 'function') {
+    const infoText = sec.infoEl
+      ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
+      : '';
+    const infoTotal = parseInfoTotal(infoText);
+
+    const existingDt = getExistingDataTable(sec.table);
+    if (existingDt) {
       try {
-        const $t = jq(sec.table);
-        if (
-          jq.fn &&
-          jq.fn.dataTable &&
-          typeof jq.fn.dataTable.isDataTable === 'function' &&
-          jq.fn.dataTable.isDataTable(sec.table)
-        ) {
-          const api = $t.DataTable();
-          if (api && typeof api.page === 'function' && typeof api.page.info === 'function') {
+        if (existingDt.kind === 'v10') {
+          const api = existingDt.api;
+          if (api && api.page && typeof api.page.info === 'function') {
             const info = api.page.info();
-            if (info && typeof info.recordsTotal === 'number') {
+            if (info && typeof info.recordsTotal === 'number' && !(infoTotal !== null && infoTotal > info.recordsTotal)) {
               const len = info.length > 0 ? info.length : 15;
               const pages = info.pages > 0 ? info.pages : Math.ceil(info.recordsTotal / len);
               return {
@@ -469,29 +506,28 @@ export const ENGINE_SOURCE = `(() => {
               };
             }
           }
-        } else if (typeof $t.dataTable === 'function') {
-          const dt = $t.dataTable();
+        } else if (existingDt.kind === 'v9') {
+          const dt = existingDt.dt;
           const s = dt && typeof dt.fnSettings === 'function' ? dt.fnSettings() : null;
           if (s && typeof s.fnRecordsTotal === 'function') {
             const total = s.fnRecordsTotal();
-            const len = s._iDisplayLength > 0 ? s._iDisplayLength : 15;
-            const start = s._iDisplayStart || 0;
-            return {
-              page: Math.floor(start / len),
-              pages: Math.ceil(total / len),
-              start: start,
-              end: Math.min(total, start + len),
-              length: len,
-              total: total,
-            };
+            if (!(total === 0 && infoTotal > 0)) {
+              const len = s._iDisplayLength > 0 ? s._iDisplayLength : 15;
+              const start = s._iDisplayStart || 0;
+              return {
+                page: Math.floor(start / len),
+                pages: Math.ceil(total / len),
+                start: start,
+                end: Math.min(total, start + len),
+                length: len,
+                total: total,
+              };
+            }
           }
         }
       } catch (e) {}
     }
 
-    const infoText = sec.infoEl
-      ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
-      : '';
     const full =
       /(?:showing|menampilkan)\\s+([\\d.,]+)\\s+(?:to|sampai)\\s+([\\d.,]+)\\s+(?:of|dari)\\s+([\\d.,]+)/i.exec(
         infoText,
@@ -502,9 +538,10 @@ export const ENGINE_SOURCE = `(() => {
       const total = Number(full[3].replace(/[.,]/g, ''));
       if (Number.isFinite(total)) {
         if (total === 0) return { page: 0, pages: 0, start: 0, end: 0, length: 15, total: 0 };
+        const scope = sec.wrapper || sec.container;
         const activeBtn =
-          sec.container.querySelector &&
-          sec.container.querySelector('.dataTables_paginate .active, .dataTables_paginate .current');
+          scope.querySelector &&
+          scope.querySelector('.dataTables_paginate .active, .dataTables_paginate .current');
         const activePageNum = activeBtn
           ? Number(String(activeBtn.innerText || activeBtn.textContent || '').replace(/\\D/g, ''))
           : 0;
@@ -531,9 +568,14 @@ export const ENGINE_SOURCE = `(() => {
 
   function parseRiwayatVisibleRows(sec) {
     if (!sec.table) return [];
-    const headers = queryAllSafe(sec.table, 'thead th, thead td').map((th) =>
-      String(th.innerText || th.textContent || '').trim(),
-    );
+    const scope = sec.wrapper || sec.container;
+    let headers = queryAllSafe(scope, '.dataTables_scrollHead thead th, .dataTables_scrollHead thead td')
+      .map((th) => String(th.innerText || th.textContent || '').trim());
+    if (!headers.some(Boolean)) {
+      headers = queryAllSafe(sec.table, 'thead th, thead td').map((th) =>
+        String(th.innerText || th.textContent || '').trim(),
+      );
+    }
     let noCol = headers.findIndex((h) => /^no\\.?$/i.test(h));
     if (noCol < 0) noCol = 0;
     const poliCol = headers.findIndex((h) => /poli|kegiatan/i.test(h));
@@ -563,6 +605,7 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   async function waitRiwayatDraw(sec, prevInfo, startSend, startComplete, baseAjax, shouldAbort) {
+    const scope = sec.wrapper || sec.container;
     const dl = Date.now() + 7000;
     const idleLimit = Date.now() + 1400;
     let sawActivity = false;
@@ -571,7 +614,7 @@ export const ENGINE_SOURCE = `(() => {
       await sleep(100);
       if (shouldAbort && shouldAbort()) return false;
       const proc =
-        sec.container.querySelector && sec.container.querySelector('.dataTables_processing');
+        scope.querySelector && scope.querySelector('.dataTables_processing');
       const processingVisible = !!(proc && isVisible(proc));
       const ajaxBusy = getAjaxActive() > baseAjax;
       const curInfo = sec.infoEl
@@ -607,33 +650,23 @@ export const ENGINE_SOURCE = `(() => {
     if (initial && initial.page === targetPage) return initial;
 
     const triggerPage = (pageIndex, curPage) => {
-      const jq = window.jQuery || window.$;
-      if (jq && sec.table && typeof jq === 'function') {
+      const existingDt = getExistingDataTable(sec.table);
+      if (existingDt) {
         try {
-          const $t = jq(sec.table);
-          if (
-            jq.fn &&
-            jq.fn.dataTable &&
-            typeof jq.fn.dataTable.isDataTable === 'function' &&
-            jq.fn.dataTable.isDataTable(sec.table)
-          ) {
-            const api = $t.DataTable();
-            if (api && typeof api.page === 'function') {
-              api.page(pageIndex).draw(false);
-              return true;
-            }
-          } else if (typeof $t.dataTable === 'function') {
-            const dt = $t.dataTable();
-            if (dt && typeof dt.fnPageChange === 'function') {
-              dt.fnPageChange(pageIndex);
-              return true;
-            }
+          if (existingDt.kind === 'v10' && existingDt.api && typeof existingDt.api.page === 'function') {
+            existingDt.api.page(pageIndex).draw(false);
+            return true;
+          }
+          if (existingDt.kind === 'v9' && existingDt.dt && typeof existingDt.dt.fnPageChange === 'function') {
+            existingDt.dt.fnPageChange(pageIndex);
+            return true;
           }
         } catch (e) {}
       }
       // Fallback: click exact or nearest page button inside .dataTables_paginate.
+      const scope = sec.wrapper || sec.container;
       const buttons = queryAllSafe(
-        sec.container,
+        scope,
         '.dataTables_paginate a, .dataTables_paginate button',
       );
       const wantLabel = String(pageIndex + 1);
