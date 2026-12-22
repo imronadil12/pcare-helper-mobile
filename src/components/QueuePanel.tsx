@@ -42,6 +42,7 @@ type Props = {
   state: PcareState;
   expanded: boolean;
   onToggle?: () => void;
+  onSkip?: () => void;
   variant?: 'bottom' | 'side';
 };
 
@@ -49,6 +50,7 @@ export function QueuePanel({
   state,
   expanded,
   onToggle,
+  onSkip,
   variant = 'bottom',
 }: Props) {
   const side = variant === 'side';
@@ -163,7 +165,7 @@ export function QueuePanel({
           queuedDates={state.tanggal}
           onQtyFocus={() => handleFieldFocus('qty')}
         />
-        <QueueLedger state={state} />
+        <QueueLedger state={state} onSkip={onSkip} />
         <PaceCard
           state={state}
           onDelayFocus={() => handleFieldFocus('delay')}
@@ -476,7 +478,13 @@ function confirmRemoveDate(date: string) {
   ]);
 }
 
-function QueueLedger({ state }: { state: PcareState }) {
+function QueueLedger({
+  state,
+  onSkip,
+}: {
+  state: PcareState;
+  onSkip?: () => void;
+}) {
   if (state.tanggal.length === 0) {
     return (
       <View style={styles.emptyCard}>
@@ -510,18 +518,38 @@ function QueueLedger({ state }: { state: PcareState }) {
               {formatDisplayDate(activeDate)}
             </Text>
           </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Remove ${formatDisplayDate(activeDate)}`}
-            onPress={() => confirmRemoveDate(activeDate)}
-            hitSlop={6}
-            style={({ pressed }) => [
-              styles.removeIconButton,
-              pressed && styles.pressedSoft,
-            ]}
-          >
-            <Text style={styles.removeIconText}>✕</Text>
-          </Pressable>
+          <View style={styles.activeHeroActions}>
+            {onSkip ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Skip ${formatDisplayDate(activeDate)} to end of queue`}
+                accessibilityHint="Jumps to the next queued date without removing progress"
+                accessibilityState={{ disabled: upcoming.length === 0 }}
+                disabled={upcoming.length === 0}
+                onPress={onSkip}
+                hitSlop={4}
+                style={({ pressed }) => [
+                  styles.skipPillButton,
+                  upcoming.length === 0 && styles.skipPillDisabled,
+                  pressed && upcoming.length > 0 && styles.pressedSoft,
+                ]}
+              >
+                <Text style={styles.skipPillText}>Skip →</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Remove ${formatDisplayDate(activeDate)}`}
+              onPress={() => confirmRemoveDate(activeDate)}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.removeIconButton,
+                pressed && styles.pressedSoft,
+              ]}
+            >
+              <Text style={styles.removeIconText}>✕</Text>
+            </Pressable>
+          </View>
         </View>
 
         <View style={styles.activeHeroBody}>
@@ -1001,6 +1029,31 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+  },
+  activeHeroActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+    flexShrink: 0,
+  },
+  skipPillButton: {
+    minHeight: 34,
+    paddingHorizontal: 10,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  skipPillDisabled: {
+    opacity: 0.35,
+  },
+  skipPillText: {
+    fontFamily: fonts.sans,
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.ink,
   },
   activePill: {
     paddingHorizontal: 9,

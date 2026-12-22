@@ -21,6 +21,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { credentialStore, type SavedCredential } from '../credentials';
+import { store } from '../store';
 import {
   card,
   colors,
@@ -74,6 +75,7 @@ export function LoginSettingsModal({ visible, onClose }: Props) {
     credentialStore.subscribe,
     credentialStore.getSnapshot,
   );
+  const appState = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [label, setLabel] = useState('');
@@ -245,6 +247,42 @@ export function LoginSettingsModal({ visible, onClose }: Props) {
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
         >
+          {/* Auto-login on/off toggle */}
+          <Pressable
+            accessibilityRole="switch"
+            accessibilityLabel="Automatic login"
+            accessibilityState={{ checked: appState.autoLoginEnabled }}
+            onPress={() => store.setAutoLoginEnabled(!appState.autoLoginEnabled)}
+            style={({ pressed }) => [
+              styles.toggleCard,
+              pressed && styles.pressedSoft,
+            ]}
+          >
+            <View style={styles.toggleCopy}>
+              <Text style={styles.toggleTitle}>Auto-login</Text>
+              <Text style={styles.toggleSub}>
+                {appState.autoLoginEnabled
+                  ? 'Automatically fills and submits the PCARE sign-in form.'
+                  : 'Paused — sign in manually on the PCARE login page.'}
+              </Text>
+            </View>
+            <View
+              style={[
+                styles.togglePill,
+                appState.autoLoginEnabled && styles.togglePillOn,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.togglePillText,
+                  appState.autoLoginEnabled && styles.togglePillTextOn,
+                ]}
+              >
+                {appState.autoLoginEnabled ? 'On' : 'Off'}
+              </Text>
+            </View>
+          </Pressable>
+
           {/* Active account summary banner */}
           <View
             style={[
@@ -557,6 +595,54 @@ const styles = StyleSheet.create({
   },
   pressedSoft: {
     opacity: 0.72,
+  },
+  toggleCard: {
+    ...quietCard,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.md,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.md,
+  },
+  toggleCopy: {
+    flex: 1,
+    gap: 2,
+  },
+  toggleTitle: {
+    fontFamily: fonts.sans,
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.ink,
+  },
+  toggleSub: {
+    fontFamily: fonts.sans,
+    fontSize: 12,
+    lineHeight: 17,
+    color: colors.muted,
+  },
+  togglePill: {
+    minWidth: 52,
+    minHeight: 34,
+    paddingHorizontal: 12,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.divider,
+    backgroundColor: colors.paperRecessed,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  togglePillOn: {
+    borderColor: colors.ink,
+    backgroundColor: colors.tealDeep,
+  },
+  togglePillText: {
+    fontFamily: fonts.mono,
+    fontSize: 12,
+    color: colors.muted,
+  },
+  togglePillTextOn: {
+    color: colors.surfacePure,
   },
   banner: {
     flexDirection: 'row',

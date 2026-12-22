@@ -94,14 +94,25 @@ assert.deepEqual(store.get().tanggal, ['2026-08-16', '2026-08-17', '2026-08-18']
 store.removeDate('2026-08-17');
 assert.deepEqual(store.get().tanggal, ['2026-08-16', '2026-08-18']);
 assert.equal(store.get().dateGoals['2026-08-17'], undefined);
-// Skip first with more remaining -> paused becomes false
+// Skip rotates active date to the back of the queue without clearing its progress
 assert.equal(store.skipDate('2026-08-16'), true);
+assert.deepEqual(store.get().tanggal, ['2026-08-18', '2026-08-16']);
+assert.equal(store.get().dateGoals['2026-08-16'], 2);
+assert.equal(store.get().initialGoals['2026-08-16'], 2);
+assert.equal(store.get().paused, true, 'Skip while paused must keep paused state');
+// Remove one -> only 1 date left, so skip returns false (nothing else to jump to)
+store.removeDate('2026-08-16');
+assert.equal(store.skipDate('2026-08-18'), false);
 assert.deepEqual(store.get().tanggal, ['2026-08-18']);
-assert.equal(store.get().paused, false);
-// Skip last remaining date -> paused becomes true (not stuck on Pause)
-assert.equal(store.skipDate('2026-08-18'), true);
+store.removeDate('2026-08-18');
 assert.deepEqual(store.get().tanggal, []);
-assert.equal(store.get().paused, true);
+
+// Auto-login toggle defaults ON and toggles cleanly
+assert.equal(store.get().autoLoginEnabled, true);
+store.setAutoLoginEnabled(false);
+assert.equal(store.get().autoLoginEnabled, false);
+store.setAutoLoginEnabled(true);
+assert.equal(store.get().autoLoginEnabled, true);
 
 // Calendar month grid (leap Feb 2028 starts Tue = index 2, 29 days, padded to 35 cells)
 const feb2028 = buildMonthGrid(2028, 1);
@@ -1134,6 +1145,10 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.start();
   await wait(300);
   assert.equal(h.state.skipped.length, 0, 'Refresh alert must not mark participant blocked');
+  assert.ok(
+    h.messages.some((m) => m.type === 'reload'),
+    'Refresh alert should request safe WebView reload',
+  );
   assert.equal(h.statuses.at(-1), 'Refresh page required');
   assert.equal(h.getSearchClicks(), 1, 'Must not keep clicking Search after a refresh alert');
   h.sandbox.PCareCore.pause();
@@ -1175,6 +1190,39 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal(tokenAtSave, 'tok-2-fresh', 'Must wait for post-search Turnstile reset to finish before clicking Simpan');
   assert.equal(h.getSaveClicks(), 1);
   assert.equal(h.state.tanggal.length, 0);
+  h.sandbox.PCareCore.pause();
+}
+
+// 4q. Three consecutive non-CAPTCHA failures request auto-reload
+{
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'valid-tok',
+      initialSimpanDisabled: true,
+      fastTimeout: true,
+      onSearchClick({ radio }) {
+        radio.disabled = false;
+      },
+    },
+  );
+  h.sandbox.PCareCore.start();
+  const deadline = Date.now() + 12000;
+  while (Date.now() < deadline && !h.messages.some((m) => m.type === 'reload')) {
+    await wait(50);
+  }
+  assert.ok(
+    h.messages.some((m) => m.type === 'reload'),
+    `Expected auto-reload request after 3 consecutive failures, got statuses: ${JSON.stringify(h.statuses)}`,
+  );
+  assert.ok(h.statuses.includes('Auto-reloading…'));
   h.sandbox.PCareCore.pause();
 }
 

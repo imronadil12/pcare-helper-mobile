@@ -29,6 +29,8 @@ export const ENGINE_SOURCE = `(() => {
   let running = false;
   let pendingNumber = null;
   let reusedLoaded = false;
+  let lastLoadedDate = null;
+  let consecutiveFails = 0;
   let abortReason = null;
   let lastAjaxInfo = '';
 
@@ -742,7 +744,8 @@ export const ENGINE_SOURCE = `(() => {
     return { ok: false, reason: 'No alert p:' + poliVal + ' a:' + aFlag + xhrTag };
   }
 
-  async function waitForRefresh() {
+  async function waitForRefresh(reason) {
+    post({ type: 'reload', reason: reason || 'PCARE requested refresh' });
     status('Refresh page required');
     while (!abortReason) {
       await sleep(250);
@@ -815,14 +818,18 @@ export const ENGINE_SOURCE = `(() => {
 
           status('Fetching…');
           const num = pendingNumber || (await getNum());
-          if (pendingNumber !== num) reusedLoaded = false;
+          if (pendingNumber !== num || lastLoadedDate !== date) reusedLoaded = false;
           pendingNumber = num;
           status('Running ' + num);
 
           const prevCard = ((document.getElementById('lblnokartu') || {}).innerText || '').replace(/\\D/g, '');
           setField('txttanggal', formatTanggal(date));
           setField('txtnokartu', num);
-          const alreadyLoaded = !reusedLoaded && !findCaptchaModal() && isParticipantFound(num).ok;
+          const alreadyLoaded =
+            !reusedLoaded &&
+            lastLoadedDate === date &&
+            !findCaptchaModal() &&
+            isParticipantFound(num).ok;
           let searchResult = 'ok';
           if (alreadyLoaded) {
             // Avoid a redundant #btnCariPeserta reload racing against fastOptions/Simpan on retry.
@@ -847,7 +854,7 @@ export const ENGINE_SOURCE = `(() => {
             continue;
           }
           if (searchResult === 'refresh') {
-            const action = await waitForRefresh();
+            const action = await waitForRefresh('PCARE requested refresh');
             if (action === 'paused') {
               abortReason = null;
               status('PAUSED');
@@ -865,6 +872,8 @@ export const ENGINE_SOURCE = `(() => {
             }
             pendingNumber = null;
             reusedLoaded = false;
+            lastLoadedDate = null;
+            consecutiveFails = 0;
             status('Skipped blocked ' + num);
             await waitDelay(delay, 'Skipped');
             continue;
@@ -873,6 +882,7 @@ export const ENGINE_SOURCE = `(() => {
 
           const found = await verifyParticipant(num);
           if (!found.ok) throw new Error('Participant not confirmed after search');
+          lastLoadedDate = date;
           status('Found ✓');
 
           clean();
@@ -955,7 +965,7 @@ export const ENGINE_SOURCE = `(() => {
             continue;
           }
           if (saveOutcome.refresh) {
-            const action = await waitForRefresh();
+            const action = await waitForRefresh('PCARE requested refresh on save');
             if (action === 'paused') {
               abortReason = null;
               status('PAUSED');
@@ -978,6 +988,8 @@ export const ENGINE_SOURCE = `(() => {
           }
           pendingNumber = null;
           reusedLoaded = false;
+          lastLoadedDate = null;
+          consecutiveFails = 0;
           status('Saved!');
           await waitDelay(delay, 'Saved');
         } catch (e) {
@@ -986,10 +998,18 @@ export const ENGINE_SOURCE = `(() => {
             status('PAUSED');
             return;
           }
+          consecutiveFails += 1;
           const reason = String((e && e.message) || e || 'Retry').replace(/\\s+/g, ' ').trim();
           const shortReason = reason.length > 48 ? reason.slice(0, 47) + '…' : reason;
           console.error('Bot Error:', e);
           log('Engine error: ' + reason);
+          if (consecutiveFails >= 3 && !getCaptchaState(null).pending) {
+            consecutiveFails = 0;
+            status('Auto-reloading…');
+            post({ type: 'reload', reason: 'Repeated failures: ' + shortReason });
+            await sleep(4000);
+            continue;
+          }
           status('Failed: ' + shortReason);
           clean();
           await waitDelay(delay, 'Failed: ' + shortReason);
@@ -1004,6 +1024,7 @@ export const ENGINE_SOURCE = `(() => {
     start: () => {
       abortReason = null;
       lastStatus = null;
+      consecutiveFails = 0;
       set('paused', 'false')
         .then(() => { if (abortReason !== 'paused') run(); })
         .catch((e) => console.error('Start failed:', e));
@@ -1011,32 +1032,33 @@ export const ENGINE_SOURCE = `(() => {
     pause: () => {
       abortReason = 'paused';
       lastStatus = null;
+      consecutiveFails = 0;
       set('paused', 'true').catch((e) => console.error('Pause failed:', e));
       status('PAUSED');
     },
     __announce: () => { signalReady(); },
-    skip: async (alreadyRemoved) => {
+    skip: async (alreadyRotated) => {
       try {
         lastStatus = null;
-        if (!alreadyRemoved) {
+        reusedLoaded = false;
+        lastLoadedDate = null;
+        consecutiveFails = 0;
+        if (!alreadyRotated) {
           const db = await getState();
           const dates = db.tanggal || [];
-          if (!dates.length) return;
-          const removed = dates.shift();
+          if (dates.length < 2) return;
+          const first = dates.shift();
+          dates.push(first);
           await set('tanggal', JSON.stringify(dates));
-          const goals = db.dateGoals || {};
-          const initials = db.initialGoals || {};
-          delete goals[removed];
-          delete initials[removed];
-          await saveMap('dateGoals', goals);
-          await saveMap('initialGoals', initials);
-          await set('paused', dates.length === 0 ? 'true' : 'false');
         }
         if (running) {
           abortReason = 'skipped';
         } else {
-          abortReason = null;
-          run();
+          const db = await getState();
+          if (db.paused === false) {
+            abortReason = null;
+            run();
+          }
         }
       } catch (e) {
         console.error('Skip failed:', e);

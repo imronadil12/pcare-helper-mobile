@@ -186,23 +186,22 @@ class StateStore {
     });
   }
 
-  /** Removes the first date and resumes running if more dates remain. */
+  /** Rotates the first date to the end of the queue without deleting its progress. */
   skipDate(expectedFirst?: string): boolean {
     const [first, ...rest] = this.state.tanggal;
-    if (!first) return false;
+    if (!first || rest.length === 0) return false;
     if (expectedFirst !== undefined && first !== expectedFirst) return false;
-    const dateGoals = { ...this.state.dateGoals };
-    const initialGoals = { ...this.state.initialGoals };
-    delete dateGoals[first];
-    delete initialGoals[first];
     this.mutate((s) => ({
       ...s,
-      tanggal: rest,
-      dateGoals,
-      initialGoals,
-      paused: rest.length === 0,
+      tanggal: [...rest, first],
     }));
     return true;
+  }
+
+  setAutoLoginEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.state.autoLoginEnabled === next) return;
+    this.mutate((s) => ({ ...s, autoLoginEnabled: next }));
   }
 
   clearSkipped(): void {
@@ -270,6 +269,7 @@ class StateStore {
       skipped: Array.isArray(raw.skipped)
         ? raw.skipped.filter((n): n is string => typeof n === 'string')
         : [],
+      autoLoginEnabled: raw.autoLoginEnabled !== false,
     };
   }
 

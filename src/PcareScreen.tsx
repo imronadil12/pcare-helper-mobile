@@ -3,7 +3,6 @@ import * as Updates from 'expo-updates';
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   AppState,
   BackHandler,
   Keyboard,
@@ -51,7 +50,6 @@ import {
 import { store } from './store';
 import { colors, fonts, heroCard, radii, spacing } from './theme';
 import { EngineMessage } from './types';
-import { formatDisplayDate } from './utils/date';
 import { normalizeUrl } from './utils/url';
 
 const APP_VERSION = appConfig.expo.version;
@@ -127,6 +125,12 @@ export function PcareScreen() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const lastUpdateCheckRef = useRef(0);
   const lastNudgeStatusRef = useRef('');
+  const statusTextRef = useRef('PAUSED');
+  const lastProgressAtRef = useRef(Date.now());
+  const autoReloadCountRef = useRef(0);
+  const lastAutoReloadAtRef = useRef(0);
+  const loadingSinceRef = useRef<number | null>(null);
+  const triggerAutoReloadRef = useRef<(reason: string) => void>(() => undefined);
   const { isUpdatePending } = Updates.useUpdates();
   const [startUrl, setStartUrl] = useState(PCARE_URL);
   const [siteMode, setSiteMode] = useState<'phone' | 'desktop'>('phone');
@@ -155,6 +159,10 @@ export function PcareScreen() {
   useEffect(() => clearInjectTimers, [clearInjectTimers]);
 
   const injectAutoLogin = useCallback((): boolean => {
+    if (!store.get().autoLoginEnabled) {
+      inject(STOP_AUTO_LOGIN_INJECTION);
+      return false;
+    }
     const saved = credentialStore.getSnapshot();
     if (!saved.loaded || !saved.username || !saved.password) {
       inject(STOP_AUTO_LOGIN_INJECTION);
@@ -240,22 +248,35 @@ export function PcareScreen() {
             );
           break;
         case 'status':
+          statusTextRef.current = message.text;
+          lastProgressAtRef.current = Date.now();
+          if (message.text.startsWith('Saved')) {
+            autoReloadCountRef.current = 0;
+          }
           setStatusText(message.text);
           break;
         case 'loginStatus':
           loginScriptReadyRef.current = true;
+          statusTextRef.current = message.text;
+          lastProgressAtRef.current = Date.now();
           setStatusText(message.text);
+          break;
+        case 'reload':
+          triggerAutoReloadRef.current(message.reason);
           break;
         case 'engineReady': {
           const wasReady = engineReadyRef.current;
           engineReadyRef.current = true;
           setEngineReady(true);
           clearInjectTimers();
+          lastProgressAtRef.current = Date.now();
           if (wasReady) break;
           if (!store.get().paused) {
+            statusTextRef.current = 'Starting…';
             setStatusText('Starting…');
             inject('window.PCareCore && window.PCareCore.start(); true;');
           } else {
+            statusTextRef.current = 'PAUSED';
             setStatusText('PAUSED');
           }
           break;
@@ -311,6 +332,11 @@ export function PcareScreen() {
 
     if (isPcareLoginUrl(pageUrl)) {
       if (engineReady) markEngineNotReady();
+      if (!state.autoLoginEnabled) {
+        inject(STOP_AUTO_LOGIN_INJECTION);
+        setStatusText('Auto-login off');
+        return undefined;
+      }
       if (!credentials.loaded) {
         setStatusText('Loading secure login…');
         return undefined;
@@ -354,6 +380,7 @@ export function PcareScreen() {
     injectEngine,
     markEngineNotReady,
     pageUrl,
+    state.autoLoginEnabled,
     state.paused,
   ]);
 
@@ -388,7 +415,11 @@ export function PcareScreen() {
       }
       if (isPcareLoginUrl(url)) {
         markEngineNotReady();
-        await credentialStore.ready;
+        await Promise.all([store.ready, credentialStore.ready]);
+        if (!store.get().autoLoginEnabled) {
+          inject(STOP_AUTO_LOGIN_INJECTION);
+          return;
+        }
         if (!loginScriptReadyRef.current) injectAutoLogin();
         return;
       }
@@ -400,9 +431,16 @@ export function PcareScreen() {
 
   const handleStart = useCallback(() => {
     void store.set('paused', 'false');
+    autoReloadCountRef.current = 0;
+    lastProgressAtRef.current = Date.now();
     setExpanded(false);
     if (isPcareLoginUrl(pageUrl)) {
       resumeDesktopAfterLoginRef.current = true;
+      if (!store.get().autoLoginEnabled) {
+        inject(STOP_AUTO_LOGIN_INJECTION);
+        setStatusText('Auto-login off');
+        return;
+      }
       setStatusText(
         injectAutoLogin() ? 'Preparing secure sign in…' : 'Login required',
       );
@@ -423,6 +461,7 @@ export function PcareScreen() {
 
   const handlePause = useCallback(() => {
     void store.set('paused', 'true');
+    autoReloadCountRef.current = 0;
     setStatusText('PAUSED');
     if (isPcareLoginUrl(pageUrl)) {
       resumeDesktopAfterLoginRef.current = false;
@@ -432,34 +471,18 @@ export function PcareScreen() {
     }
   }, [engineReady, inject, pageUrl]);
 
+  /** Rotates the active date to the end of the queue without clearing its progress. */
   const handleSkip = useCallback(() => {
     const first = state.tanggal[0];
-    if (!first) return;
-    const performSkip = () => {
+    if (!first || state.tanggal.length < 2) return;
+    if (!store.skipDate(first)) return;
+    lastProgressAtRef.current = Date.now();
+    if (!store.get().paused) {
       setExpanded(false);
-      if (!store.skipDate(first)) return;
-      const empty = store.get().tanggal.length === 0;
-      if (empty) setStatusText('ALL DONE');
-      else if (!engineReadyRef.current) setStatusText('Skipped');
       if (engineReadyRef.current) {
         inject('window.PCareCore && window.PCareCore.skip(true); true;');
       }
-    };
-    const message = `${formatDisplayDate(first)} will be removed from the queue and running will resume.`;
-    if (Platform.OS === 'web') {
-      if (typeof window !== 'undefined' && window.confirm(`Skip first date?\n\n${message}`)) {
-        performSkip();
-      }
-      return;
     }
-    Alert.alert(
-      'Skip first date?',
-      message,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Skip', style: 'destructive', onPress: performSkip },
-      ],
-    );
   }, [inject, state.tanggal]);
 
   // Cloudflare Turnstile rejects the login when the WebView claims to be a
@@ -500,18 +523,94 @@ export function PcareScreen() {
     }
   }, [addressText, loadError, markEngineNotReady, startUrl]);
 
+  const reloadWebView = useCallback(
+    (label: string) => {
+      setLoadError(false);
+      statusTextRef.current = label;
+      setStatusText(label);
+      lastProgressAtRef.current = Date.now();
+      loginScriptReadyRef.current = false;
+      markEngineNotReady();
+      if (loadError || isWebDevMock) {
+        setStartUrl(currentUrlRef.current || PCARE_URL);
+        setWebViewKey((key) => key + 1);
+      } else {
+        webViewRef.current?.reload();
+      }
+    },
+    [isWebDevMock, loadError, markEngineNotReady],
+  );
+
   const handleReload = useCallback(() => {
-    setLoadError(false);
-    setStatusText('Reloading…');
-    loginScriptReadyRef.current = false;
-    markEngineNotReady();
-    if (loadError || isWebDevMock) {
-      setStartUrl(currentUrlRef.current || PCARE_URL);
-      setWebViewKey((key) => key + 1);
-    } else {
-      webViewRef.current?.reload();
-    }
-  }, [isWebDevMock, loadError, markEngineNotReady]);
+    autoReloadCountRef.current = 0;
+    reloadWebView('Reloading…');
+  }, [reloadWebView]);
+
+  // Auto-reload only on genuine stalls / repeated failures — never during CAPTCHA or login.
+  const triggerAutoReload = useCallback(
+    (reason: string) => {
+      if (store.get().paused) return;
+      if (!isPcareAppUrl(currentUrlRef.current)) return;
+      const curStatus = statusTextRef.current;
+      if (
+        curStatus.startsWith('Solve the human check') ||
+        curStatus.startsWith('Verifying check')
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastAutoReloadAtRef.current < 30_000) return;
+      if (autoReloadCountRef.current >= 3) {
+        statusTextRef.current = 'Refresh page required';
+        setStatusText('Refresh page required');
+        return;
+      }
+      console.log('[watchdog] auto-reloading:', reason);
+      autoReloadCountRef.current += 1;
+      lastAutoReloadAtRef.current = now;
+      reloadWebView('Auto-reloading…');
+    },
+    [reloadWebView],
+  );
+  triggerAutoReloadRef.current = triggerAutoReload;
+
+  useEffect(() => {
+    statusTextRef.current = statusText;
+  }, [statusText]);
+
+  // Stuck-page watchdog: reloads if a running PCARE page hangs loading (>35s)
+  // or makes zero status progress (>65s), strictly skipping CAPTCHA/login/idle states.
+  useEffect(() => {
+    if (state.paused) return undefined;
+    const interval = setInterval(() => {
+      if (store.get().paused) return;
+      if (!isPcareAppUrl(currentUrlRef.current)) return;
+      const cur = statusTextRef.current;
+      if (
+        cur === 'PAUSED' ||
+        cur === 'ALL DONE' ||
+        cur === 'Open Pendaftaran page…' ||
+        cur === 'Refresh page required' ||
+        cur === 'Auto-login off' ||
+        cur === 'Login required' ||
+        cur.startsWith('Solve the human check') ||
+        cur.startsWith('Verifying check')
+      ) {
+        lastProgressAtRef.current = Date.now();
+        return;
+      }
+      const now = Date.now();
+      if (loadingSinceRef.current !== null && now - loadingSinceRef.current > 35_000) {
+        loadingSinceRef.current = null;
+        triggerAutoReload('Page load stalled');
+        return;
+      }
+      if (now - lastProgressAtRef.current > 65_000) {
+        triggerAutoReload('No progress for 65s');
+      }
+    }, 5000);
+    return () => clearInterval(interval);
+  }, [state.paused, triggerAutoReload]);
 
   const handleBack = useCallback(() => {
     if (!canGoBackRef.current) return;
@@ -611,14 +710,15 @@ export function PcareScreen() {
   const activeAccount = credentials.accounts.find(
     (account) => account.id === credentials.activeId,
   );
-  const activeDate = state.tanggal[0];
   const otaId =
     !Updates.isEmbeddedLaunch && Updates.updateId
       ? Updates.updateId.slice(0, 6)
       : '';
   const buildLabel = `v${APP_VERSION} (${APP_BUILD}${otaId ? ` · ${otaId}` : ''})`;
   const toolsHasActiveBadge =
-    hasSavedLogin || siteMode === 'desktop' || addressBarVisible;
+    (state.autoLoginEnabled && hasSavedLogin) ||
+    siteMode === 'desktop' ||
+    addressBarVisible;
 
   return (
     <View
@@ -862,16 +962,20 @@ export function PcareScreen() {
                   nextUrl !== prevUrl &&
                   nextUrl.split('#')[0] === prevUrl.split('#')[0];
                 if (!sameDocHash) {
+                  loadingSinceRef.current = Date.now();
                   loginScriptReadyRef.current = false;
                   markEngineNotReady();
                 }
               }}
               onLoad={() => {
+                loadingSinceRef.current = null;
                 setLoadError(false);
                 setLoadProgress(0);
               }}
               onLoadProgress={(event) => setLoadProgress(event.nativeEvent.progress)}
               onLoadEnd={(event) => {
+                loadingSinceRef.current = null;
+                lastProgressAtRef.current = Date.now();
                 setLoadProgress(0);
                 void handleLoadEnd(event);
               }}
@@ -910,6 +1014,7 @@ export function PcareScreen() {
                   event.preventDefault();
                   return;
                 }
+                loadingSinceRef.current = null;
                 setLoadProgress(0);
                 setLoadError(true);
               }}
@@ -948,13 +1053,19 @@ export function PcareScreen() {
 
         {isTabletLandscape ? (
           <View style={styles.sidebar}>
-            <QueuePanel state={state} expanded variant="side" />
+            <QueuePanel
+              state={state}
+              expanded
+              onSkip={handleSkip}
+              variant="side"
+            />
           </View>
         ) : (
           <QueuePanel
             state={state}
             expanded={expanded}
             onToggle={() => setExpanded((value) => !value)}
+            onSkip={handleSkip}
           />
         )}
       </View>
@@ -981,27 +1092,72 @@ export function PcareScreen() {
             onStartShouldSetResponder={() => true}
           >
             <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Skip active date"
-              accessibilityState={{ disabled: !activeDate }}
-              disabled={!activeDate}
-              onPress={() => {
-                setShowToolsMenu(false);
-                handleSkip();
-              }}
+              accessibilityRole="switch"
+              accessibilityLabel="Automatic login"
+              accessibilityState={{ checked: state.autoLoginEnabled }}
+              onPress={() => store.setAutoLoginEnabled(!state.autoLoginEnabled)}
               style={({ pressed }) => [
                 styles.menuRow,
-                !activeDate && styles.utilityDisabled,
-                pressed && activeDate && styles.menuRowPressed,
+                pressed && styles.menuRowPressed,
               ]}
             >
               <View style={styles.menuRowCopy}>
-                <Text style={styles.menuRowTitle}>Skip active date</Text>
+                <View style={styles.menuTitleWithDot}>
+                  {state.autoLoginEnabled && hasSavedLogin ? (
+                    <View style={styles.loginDot} accessibilityElementsHidden />
+                  ) : null}
+                  <Text style={styles.menuRowTitle}>Auto-login</Text>
+                </View>
                 <Text style={styles.menuRowMeta} numberOfLines={1}>
-                  {activeDate ? formatDisplayDate(activeDate) : 'No date queued'}
+                  {state.autoLoginEnabled
+                    ? activeAccount
+                      ? activeAccount.label
+                      : hasSavedLogin
+                        ? credentials.username
+                        : 'On (no account saved)'
+                    : 'Off — sign in manually'}
                 </Text>
               </View>
-              <Text style={styles.menuRowCue}>Skip</Text>
+              <View
+                style={[
+                  styles.menuBadge,
+                  state.autoLoginEnabled && styles.menuBadgeActive,
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.menuBadgeText,
+                    state.autoLoginEnabled && styles.menuBadgeTextActive,
+                  ]}
+                >
+                  {state.autoLoginEnabled ? 'On' : 'Off'}
+                </Text>
+              </View>
+            </Pressable>
+
+            <View style={styles.menuDivider} />
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Saved login accounts"
+              onPress={() => {
+                setShowToolsMenu(false);
+                setShowLoginSettings(true);
+              }}
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && styles.menuRowPressed,
+              ]}
+            >
+              <View style={styles.menuRowCopy}>
+                <Text style={styles.menuRowTitle}>Saved logins</Text>
+                <Text style={styles.menuRowMeta} numberOfLines={1}>
+                  {credentials.accounts.length === 0
+                    ? 'Add PCARE account'
+                    : `${credentials.accounts.length} ${credentials.accounts.length === 1 ? 'account' : 'accounts'} saved`}
+                </Text>
+              </View>
+              <Text style={styles.menuRowCue}>Manage</Text>
             </Pressable>
 
             <View style={styles.menuDivider} />
@@ -1039,38 +1195,6 @@ export function PcareScreen() {
                   {siteMode === 'phone' ? 'Phone' : 'Desk'}
                 </Text>
               </View>
-            </Pressable>
-
-            <View style={styles.menuDivider} />
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Automatic login settings"
-              onPress={() => {
-                setShowToolsMenu(false);
-                setShowLoginSettings(true);
-              }}
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && styles.menuRowPressed,
-              ]}
-            >
-              <View style={styles.menuRowCopy}>
-                <View style={styles.menuTitleWithDot}>
-                  {hasSavedLogin ? (
-                    <View style={styles.loginDot} accessibilityElementsHidden />
-                  ) : null}
-                  <Text style={styles.menuRowTitle}>Automatic login</Text>
-                </View>
-                <Text style={styles.menuRowMeta} numberOfLines={1}>
-                  {activeAccount
-                    ? activeAccount.label
-                    : hasSavedLogin
-                      ? credentials.username
-                      : 'Not configured'}
-                </Text>
-              </View>
-              <Text style={styles.menuRowCue}>Manage</Text>
             </Pressable>
 
             <View style={styles.menuDivider} />

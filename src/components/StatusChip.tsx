@@ -28,6 +28,7 @@ function toneFor(status: string): Tone {
     upper.includes('SOLVE THE HUMAN CHECK') ||
     upper.includes('REFRESH') ||
     upper.includes('LOGIN REQUIRED') ||
+    upper.includes('AUTO-LOGIN OFF') ||
     upper.includes('OPEN PENDAFTARAN') ||
     upper.includes('WAITING')
   ) {

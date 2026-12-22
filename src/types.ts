@@ -20,6 +20,8 @@ export type PcareState = {
   delayMs: number;
   /** Blocked card numbers, never retried for the current run. */
   skipped: string[];
+  /** Whether the PCARE login page auto-fills/submits saved credentials. */
+  autoLoginEnabled: boolean;
 };
 
 export type StateKey =
@@ -37,6 +39,7 @@ type EngineMessageBase =
   | { type: 'status'; text: string }
   | { type: 'loginStatus'; text: string }
   | { type: 'engineReady' }
+  | { type: 'reload'; reason: string }
   | { type: 'log'; text: string };
 
 /** Envelope with per-context id + sequence so duplicate deliveries can be dropped. */
@@ -49,4 +52,5 @@ export const DEFAULT_STATE: PcareState = {
   paused: true,
   delayMs: 3000,
   skipped: [],
+  autoLoginEnabled: true,
 };
