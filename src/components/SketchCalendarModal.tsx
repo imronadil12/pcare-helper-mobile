@@ -124,11 +124,14 @@ export function SketchCalendarModal({
       ? `Use ${dayCount} days`
       : 'Use date';
 
+  if (!visible) return null;
+
   return (
     <Modal
       visible={visible}
       animationType="fade"
       transparent
+      statusBarTranslucent
       onRequestClose={onClose}
     >
       <View
@@ -167,6 +170,7 @@ export function SketchCalendarModal({
 
           <ScrollView
             showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.dialogBody}
           >
             {/* Selection summary */}

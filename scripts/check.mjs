@@ -1277,4 +1277,59 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.pause();
 }
 
+// 4s. UI hold (editing Queue fields/calendar) pauses new searches until released,
+//     never steals focus when WebView is unfocused, and skips redundant scheme navigation.
+{
+  let focusCalled = false;
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'tok-valid',
+      onSearchClick({ radio }) {
+        radio.disabled = false;
+      },
+    },
+  );
+  h.sandbox.__pcareBridgeOk = true;
+  h.sandbox.location.href = 'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Pendaftaran';
+  h.sandbox.document.hasFocus = () => false;
+  h.elements.btnSimpanPendaftaran.focus = () => { focusCalled = true; };
+
+  h.sandbox.PCareCore.setHold(true);
+  h.sandbox.PCareCore.start();
+  await wait(400);
+  assert.equal(h.getSearchClicks(), 0, 'Must not click Search while user is editing fields');
+  assert.ok(
+    h.statuses.includes('Waiting (editing)…'),
+    `Expected Waiting (editing)… while held, got ${JSON.stringify(h.statuses)}`,
+  );
+
+  // Simulate user changing date queue while held, then closing Queue
+  h.state.tanggal = ['2026-08-20'];
+  h.state.dateGoals = { '2026-08-20': 1 };
+  h.state.initialGoals = { '2026-08-20': 1 };
+  h.sandbox.PCareCore.setHold(false);
+
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline && h.state.tanggal.length > 0) {
+    await wait(50);
+  }
+  assert.equal(h.getSaveClicks(), 1, 'Must resume immediately and save once hold clears');
+  assert.equal(h.elements.txttanggal.value, '20-08-2026', 'Must pick up dates edited while held');
+  assert.equal(focusCalled, false, 'Must not steal Android focus when WebView is unfocused');
+  assert.equal(
+    h.sandbox.location.href,
+    'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Pendaftaran',
+    'Must skip redundant pcarehelper:// scheme navigation once postMessage is confirmed',
+  );
+  h.sandbox.PCareCore.pause();
+}
+
 console.log('All verification checks passed!');

@@ -5,6 +5,7 @@ import {
   ActivityIndicator,
   AppState,
   BackHandler,
+  Dimensions,
   Keyboard,
   Modal,
   Platform,
@@ -89,8 +90,11 @@ function MoreDotsIcon({ active }: { active?: boolean }) {
 export function PcareScreen() {
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
-  const isTabletLandscape = Math.min(width, height) >= 600 && width > height;
-  const isPhoneLandscape = width > height && !isTabletLandscape;
+  const screen = Dimensions.get('screen');
+  const screenW = Platform.OS === 'web' ? width : screen.width;
+  const screenH = Platform.OS === 'web' ? height : screen.height;
+  const isTabletLandscape = Math.min(screenW, screenH) >= 600 && screenW > screenH;
+  const isPhoneLandscape = screenW > screenH && !isTabletLandscape;
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const credentials = useSyncExternalStore(
     credentialStore.subscribe,
@@ -105,6 +109,7 @@ export function PcareScreen() {
   const canGoBackRef = useRef(false);
   const currentUrlRef = useRef(PCARE_URL);
   const seenMessagesRef = useRef<Set<string>>(new Set());
+  const bridgeConfirmedRef = useRef(false);
   const engineReadyRef = useRef(false);
   const loginScriptReadyRef = useRef(false);
   const injectTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
@@ -113,12 +118,24 @@ export function PcareScreen() {
   const [pageUrl, setPageUrl] = useState('');
   const [statusText, setStatusText] = useState('PAUSED');
   const [expanded, setExpanded] = useState(false);
+  const [queueEditing, setQueueEditing] = useState(false);
+  const [addressFocused, setAddressFocused] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
   const [loadProgress, setLoadProgress] = useState(0);
   const [showAddressBar, setShowAddressBar] = useState(false);
   const [showToolsMenu, setShowToolsMenu] = useState(false);
   const [showLoginSettings, setShowLoginSettings] = useState(false);
+  const expandedRef = useRef(false);
+  const uiBusy =
+    (!isTabletLandscape && expanded) ||
+    queueEditing ||
+    showToolsMenu ||
+    showLoginSettings ||
+    addressFocused;
+  const uiBusyRef = useRef(false);
+  expandedRef.current = expanded;
+  uiBusyRef.current = uiBusy;
   const [webViewKey, setWebViewKey] = useState(0);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [reloadingUpdate, setReloadingUpdate] = useState(false);
@@ -151,6 +168,7 @@ export function PcareScreen() {
   }, []);
 
   const markEngineNotReady = useCallback(() => {
+    bridgeConfirmedRef.current = false;
     engineReadyRef.current = false;
     setEngineReady(false);
     clearInjectTimers();
@@ -271,6 +289,9 @@ export function PcareScreen() {
           clearInjectTimers();
           lastProgressAtRef.current = Date.now();
           if (wasReady) break;
+          if (uiBusyRef.current) {
+            inject('window.PCareCore && window.PCareCore.setHold && window.PCareCore.setHold(true); true;');
+          }
           if (!store.get().paused) {
             statusTextRef.current = 'Starting…';
             setStatusText('Starting…');
@@ -315,14 +336,27 @@ export function PcareScreen() {
 
   const handleMessage = useCallback(
     (event: WebViewMessageEvent) => {
+      if (!bridgeConfirmedRef.current) {
+        bridgeConfirmedRef.current = true;
+        inject('window.__pcareBridgeOk = true; true;');
+      }
       try {
         processEngineMessage(JSON.parse(event.nativeEvent.data) as EngineMessage);
       } catch {
         return;
       }
     },
-    [processEngineMessage],
+    [inject, processEngineMessage],
   );
+
+  // Hold new engine searches while the user is editing Queue fields/modals so
+  // Turnstile isn't triggered inside an occluded or unfocused WebView.
+  useEffect(() => {
+    if (!engineReady) return;
+    inject(
+      `window.PCareCore && window.PCareCore.setHold && window.PCareCore.setHold(${uiBusy ? 'true' : 'false'}); true;`,
+    );
+  }, [engineReady, inject, uiBusy]);
 
   // Login gets its own narrowly-scoped script; the registration pages get the
   // automation engine. Both pages can keep requests hanging, which delays
@@ -430,6 +464,7 @@ export function PcareScreen() {
   );
 
   const handleStart = useCallback(() => {
+    Keyboard.dismiss();
     void store.set('paused', 'false');
     autoReloadCountRef.current = 0;
     lastProgressAtRef.current = Date.now();
@@ -478,12 +513,17 @@ export function PcareScreen() {
     if (!store.skipDate(first)) return;
     lastProgressAtRef.current = Date.now();
     if (!store.get().paused) {
+      Keyboard.dismiss();
       setExpanded(false);
       if (engineReadyRef.current) {
         inject('window.PCareCore && window.PCareCore.skip(true); true;');
       }
     }
   }, [inject, state.tanggal]);
+
+  const handleToggleQueue = useCallback(() => {
+    setExpanded((value) => !value);
+  }, []);
 
   // Cloudflare Turnstile rejects the login when the WebView claims to be a
   // desktop browser (the spoofed user-agent conflicts with the real WebView
@@ -549,7 +589,7 @@ export function PcareScreen() {
   // Auto-reload only on genuine stalls / repeated failures — never during CAPTCHA or login.
   const triggerAutoReload = useCallback(
     (reason: string) => {
-      if (store.get().paused) return;
+      if (store.get().paused || uiBusyRef.current) return;
       if (!isPcareAppUrl(currentUrlRef.current)) return;
       const curStatus = statusTextRef.current;
       if (
@@ -583,12 +623,16 @@ export function PcareScreen() {
   useEffect(() => {
     if (state.paused) return undefined;
     const interval = setInterval(() => {
-      if (store.get().paused) return;
+      if (store.get().paused || uiBusyRef.current) {
+        lastProgressAtRef.current = Date.now();
+        return;
+      }
       if (!isPcareAppUrl(currentUrlRef.current)) return;
       const cur = statusTextRef.current;
       if (
         cur === 'PAUSED' ||
         cur === 'ALL DONE' ||
+        cur === 'Waiting (editing)…' ||
         cur === 'Open Pendaftaran page…' ||
         cur === 'Refresh page required' ||
         cur === 'Auto-login off' ||
@@ -692,10 +736,15 @@ export function PcareScreen() {
     }
   }, [statusText]);
 
-  // Android hardware back navigates the WebView history first.
+  // Android hardware back collapses Queue first, then navigates WebView history.
   useEffect(() => {
     if (Platform.OS === 'web') return undefined;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (expandedRef.current) {
+        Keyboard.dismiss();
+        setExpanded(false);
+        return true;
+      }
       if (canGoBackRef.current) {
         webViewRef.current?.goBack();
         return true;
@@ -909,9 +958,11 @@ export function PcareScreen() {
                 onSubmitEditing={handleGo}
                 onFocus={() => {
                   addressFocusedRef.current = true;
+                  setAddressFocused(true);
                 }}
                 onBlur={() => {
                   addressFocusedRef.current = false;
+                  setAddressFocused(false);
                 }}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -1084,6 +1135,7 @@ export function PcareScreen() {
               state={state}
               expanded
               onSkip={handleSkip}
+              onEditingChange={setQueueEditing}
               variant="side"
             />
           </View>
@@ -1091,8 +1143,9 @@ export function PcareScreen() {
           <QueuePanel
             state={state}
             expanded={expanded}
-            onToggle={() => setExpanded((value) => !value)}
+            onToggle={handleToggleQueue}
             onSkip={handleSkip}
+            onEditingChange={setQueueEditing}
           />
         )}
       </View>

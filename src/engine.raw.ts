@@ -32,6 +32,7 @@ export const ENGINE_SOURCE = `(() => {
   let lastLoadedDate = null;
   let consecutiveFails = 0;
   let abortReason = null;
+  let uiHeld = false;
   let lastAjaxInfo = '';
 
   function installAjaxProbe() {
@@ -52,17 +53,36 @@ export const ENGINE_SOURCE = `(() => {
     } catch (e) {}
   }
 
+  /** Parks automation cleanly while the user edits Queue fields or modals. */
+  async function waitWhileHeld() {
+    if (!uiHeld) return false;
+    status('Waiting (editing)…');
+    while (uiHeld && !abortReason) {
+      await sleep(200);
+    }
+    return true;
+  }
+
   /** Sleeps in short slices so Pause/Skip interrupt immediately, updating 1s countdowns. */
   async function waitDelay(ms, label) {
     if (ms < 1000) {
       await sleep(ms);
+      if (uiHeld && !abortReason) await waitWhileHeld();
       return;
     }
     const end = Date.now() + ms;
     while (true) {
       if (abortReason) return;
       const leftMs = end - Date.now();
-      if (leftMs <= 0) return;
+      if (leftMs <= 0) {
+        if (uiHeld) await waitWhileHeld();
+        return;
+      }
+      if (uiHeld) {
+        status('Waiting (editing)…');
+        await sleep(200);
+        continue;
+      }
       status(label + ' (' + Math.ceil(leftMs / 1000) + 's)');
       await sleep(Math.min(200, leftMs));
     }
@@ -89,14 +109,17 @@ export const ENGINE_SOURCE = `(() => {
     const bridge =
       window.ReactNativeWebView &&
       typeof window.ReactNativeWebView.postMessage === 'function';
+    let sentViaBridge = false;
     if (bridge) {
       try {
         window.ReactNativeWebView.postMessage(json);
+        sentViaBridge = true;
       } catch (e) {
         console.error('postMessage failed', e);
       }
     }
     if (
+      !(sentViaBridge && window.__pcareBridgeOk) &&
       document.readyState !== 'loading' &&
       !(window.ReactNativeWebView && window.ReactNativeWebView.__noScheme)
     ) {
@@ -434,14 +457,14 @@ export const ENGINE_SOURCE = `(() => {
         idleTicks = 0;
         status('Searching…');
         nextClickAt = Date.now() + 2000;
-      } else if (Date.now() >= nextClickAt) {
+      } else if (!uiHeld && Date.now() >= nextClickAt) {
         status('Searching…');
         const searchBtn = document.getElementById('btnCariPeserta');
         if (searchBtn && !searchBtn.disabled) searchBtn.click();
         nextClickAt = Date.now() + 15000;
       }
 
-      idleTicks += 1;
+      if (!uiHeld) idleTicks += 1;
       if (idleTicks >= 360) return 'timeout';
       await sleep(250);
     }
@@ -850,6 +873,10 @@ export const ENGINE_SOURCE = `(() => {
             await saveMap('initialGoals', initialGoals);
           }
 
+          if (await waitWhileHeld()) {
+            continue;
+          }
+
           if (!document.getElementById('txtnokartu') || !document.getElementById('btnCariPeserta')) {
             status('Open Pendaftaran page…');
             await sleep(500);
@@ -1000,7 +1027,11 @@ export const ENGINE_SOURCE = `(() => {
           lastAjaxInfo = '';
           const preSaveAjax = getAjaxActive();
           status('Saving…');
-          if (typeof btn.focus === 'function') {
+          if (
+            !uiHeld &&
+            typeof btn.focus === 'function' &&
+            (!document.hasFocus || document.hasFocus())
+          ) {
             try { btn.focus(); } catch (e) {}
           }
           if (typeof window.MouseEvent === 'function' && typeof btn.dispatchEvent === 'function') {
@@ -1094,6 +1125,10 @@ export const ENGINE_SOURCE = `(() => {
       status('PAUSED');
     },
     __announce: () => { signalReady(); },
+    setHold: (flag) => {
+      uiHeld = !!flag;
+      if (!uiHeld && lastStatus === 'Waiting (editing)…') lastStatus = null;
+    },
     skip: async (alreadyRotated) => {
       try {
         lastStatus = null;

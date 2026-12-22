@@ -1,4 +1,4 @@
-import { type ComponentRef, useCallback, useEffect, useRef, useState } from 'react';
+import { type ComponentRef, memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Keyboard,
@@ -43,26 +43,41 @@ type Props = {
   expanded: boolean;
   onToggle?: () => void;
   onSkip?: () => void;
+  onEditingChange?: (editing: boolean) => void;
   variant?: 'bottom' | 'side';
 };
 
-export function QueuePanel({
+export const QueuePanel = memo(function QueuePanel({
   state,
   expanded,
   onToggle,
   onSkip,
+  onEditingChange,
   variant = 'bottom',
 }: Props) {
   const side = variant === 'side';
   const insets = useSafeAreaInsets();
-  const { height: windowHeight } = useWindowDimensions();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const [focusedField, setFocusedField] = useState<'qty' | 'delay' | null>(null);
+  const [startDate, setStartDate] = useState<string | null>(null);
+  const [endDate, setEndDate] = useState<string | null>(null);
+  const [calendarOpen, setCalendarOpen] = useState(false);
+  const lastOrientationWidthRef = useRef(windowWidth);
   const closedWindowHeightRef = useRef(windowHeight);
+  const wasExpandedRef = useRef(expanded);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const focusedFieldRef = useRef<'qty' | 'delay' | null>(null);
 
-  if (keyboardHeight === 0) {
+  if (lastOrientationWidthRef.current !== windowWidth) {
+    lastOrientationWidthRef.current = windowWidth;
     closedWindowHeightRef.current = windowHeight;
+  } else if (keyboardHeight === 0) {
+    // Only grow the baseline height so an early adjustResize shrink never poisons it.
+    closedWindowHeightRef.current = Math.max(
+      closedWindowHeightRef.current,
+      windowHeight,
+    );
   }
 
   const scrollFocusedIntoView = useCallback((field: 'qty' | 'delay') => {
@@ -82,12 +97,29 @@ export function QueuePanel({
     });
     const hide = Keyboard.addListener(hideEvent, () => {
       setKeyboardHeight(0);
+      focusedFieldRef.current = null;
+      setFocusedField(null);
     });
     return () => {
       show.remove();
       hide.remove();
     };
   }, []);
+
+  useEffect(() => {
+    const wasExpanded = wasExpandedRef.current;
+    wasExpandedRef.current = expanded;
+    if (expanded || !wasExpanded) return;
+    Keyboard.dismiss();
+    focusedFieldRef.current = null;
+    setFocusedField(null);
+    setCalendarOpen(false);
+  }, [expanded]);
+
+  const editing = calendarOpen || focusedField !== null;
+  useEffect(() => {
+    onEditingChange?.(editing);
+  }, [editing, onEditingChange]);
 
   useEffect(() => {
     if (keyboardHeight <= 0 || !expanded || !focusedFieldRef.current) return undefined;
@@ -99,17 +131,33 @@ export function QueuePanel({
   const handleFieldFocus = useCallback(
     (field: 'qty' | 'delay') => {
       focusedFieldRef.current = field;
+      setFocusedField(field);
       setTimeout(() => scrollFocusedIntoView(field), 120);
     },
     [scrollFocusedIntoView],
   );
 
-  // Guard against double-padding on older Android devices where adjustResize shrinks the window.
+  const handleFieldBlur = useCallback((field: 'qty' | 'delay') => {
+    if (focusedFieldRef.current === field) {
+      focusedFieldRef.current = null;
+    }
+    setFocusedField((current) => (current === field ? null : current));
+  }, []);
+
+  const handleOpenCalendar = useCallback(() => {
+    Keyboard.dismiss();
+    focusedFieldRef.current = null;
+    setFocusedField(null);
+    setCalendarOpen(true);
+  }, []);
+
+  // Guard against double-padding on Android devices where adjustResize shrinks the window.
   const windowShrunk = Math.max(0, closedWindowHeightRef.current - windowHeight);
-  const keyboardLift =
+  const rawLift =
     keyboardHeight > 0
       ? Math.max(0, keyboardHeight - windowShrunk - insets.bottom)
       : 0;
+  const keyboardLift = Math.min(rawLift, Math.max(0, Math.round(windowHeight * 0.55)));
   const keyboardOpen = keyboardHeight > 0;
 
   const active = state.tanggal[0];
@@ -128,6 +176,7 @@ export function QueuePanel({
       style={[
         styles.shell,
         !side && styles.shellBottom,
+        !side && expanded && styles.shellExpandedOverlay,
         !side && expanded && keyboardOpen && styles.shellKeyboard,
         expanded && keyboardLift > 0 && { paddingBottom: keyboardLift },
         side && styles.shellSide,
@@ -144,6 +193,7 @@ export function QueuePanel({
             totalRemaining={totalRemaining}
             dateCount={state.tanggal.length}
             delayMs={state.delayMs}
+            keyboardOpen={keyboardOpen}
             onToggle={onToggle}
           />
         </View>
@@ -162,15 +212,32 @@ export function QueuePanel({
         keyboardShouldPersistTaps="handled"
       >
         <AddDateForm
-          queuedDates={state.tanggal}
+          startDate={startDate}
+          endDate={endDate}
+          onOpenCalendar={handleOpenCalendar}
           onQtyFocus={() => handleFieldFocus('qty')}
+          onQtyBlur={() => handleFieldBlur('qty')}
         />
         <QueueLedger state={state} onSkip={onSkip} />
         <PaceCard
           state={state}
+          expanded={expanded}
           onDelayFocus={() => handleFieldFocus('delay')}
+          onDelayBlur={() => handleFieldBlur('delay')}
         />
       </ScrollView>
+
+      <SketchCalendarModal
+        visible={calendarOpen}
+        initialStart={startDate}
+        initialEnd={endDate}
+        queuedDates={state.tanggal}
+        onConfirm={(nextStart, nextEnd) => {
+          setStartDate(nextStart);
+          setEndDate(nextEnd);
+        }}
+        onClose={() => setCalendarOpen(false)}
+      />
 
       {!expanded ? (
         <CollapsedDock
@@ -185,17 +252,19 @@ export function QueuePanel({
       ) : null}
     </View>
   );
-}
+});
 
 function PanelHeader({
   totalRemaining,
   dateCount,
   delayMs,
+  keyboardOpen,
   onToggle,
 }: {
   totalRemaining: number;
   dateCount: number;
   delayMs: number;
+  keyboardOpen: boolean;
   onToggle?: () => void;
 }) {
   const delayLabel = `${formatDelaySeconds(delayMs)}s`;
@@ -215,19 +284,37 @@ function PanelHeader({
           <Text style={styles.summaryPillText}>{delayLabel}</Text>
         </View>
       </View>
-      {onToggle ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Hide queue panel"
-          onPress={onToggle}
-          style={({ pressed }) => [
-            styles.hidePill,
-            pressed && styles.pressedSoft,
-          ]}
-        >
-          <Text style={styles.hidePillText}>Hide ▾</Text>
-        </Pressable>
-      ) : null}
+      <View style={styles.headerActions}>
+        {keyboardOpen ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Done editing"
+            onPress={() => Keyboard.dismiss()}
+            style={({ pressed }) => [
+              styles.donePill,
+              pressed && styles.pressedSoft,
+            ]}
+          >
+            <Text style={styles.donePillText}>Done</Text>
+          </Pressable>
+        ) : null}
+        {onToggle ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Hide queue panel"
+            onPress={() => {
+              Keyboard.dismiss();
+              onToggle();
+            }}
+            style={({ pressed }) => [
+              styles.hidePill,
+              pressed && styles.pressedSoft,
+            ]}
+          >
+            <Text style={styles.hidePillText}>Hide ▾</Text>
+          </Pressable>
+        ) : null}
+      </View>
     </View>
   );
 }
@@ -313,24 +400,33 @@ function CollapsedDock({
 const DEFAULT_QTY = '1000';
 
 function AddDateForm({
-  queuedDates,
+  startDate,
+  endDate,
+  onOpenCalendar,
   onQtyFocus,
+  onQtyBlur,
 }: {
-  queuedDates: string[];
+  startDate: string | null;
+  endDate: string | null;
+  onOpenCalendar: () => void;
   onQtyFocus?: () => void;
+  onQtyBlur?: () => void;
 }) {
-  const [startDate, setStartDate] = useState<string | null>(null);
-  const [endDate, setEndDate] = useState<string | null>(null);
   const [qty, setQty] = useState(DEFAULT_QTY);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [calendarOpen, setCalendarOpen] = useState(false);
+
+  useEffect(() => {
+    setError(null);
+    setNotice(null);
+  }, [startDate, endDate]);
 
   const rangeDates =
     startDate && endDate ? expandDateRange(startDate, endDate) : null;
   const isRange = Boolean(startDate && endDate && endDate !== startDate);
 
   const handleAdd = () => {
+    Keyboard.dismiss();
     setNotice(null);
     if (!startDate) {
       setError('Pick a visit date or range first.');
@@ -388,7 +484,7 @@ function AddDateForm({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Choose visit date or range"
-          onPress={() => setCalendarOpen(true)}
+          onPress={onOpenCalendar}
           style={({ pressed }) => [
             styles.dateButton,
             startDate && styles.dateButtonPicked,
@@ -411,6 +507,7 @@ function AddDateForm({
           style={styles.qtyInput}
           value={qty}
           onFocus={onQtyFocus}
+          onBlur={onQtyBlur}
           onChangeText={(text) => {
             setQty(text.replace(/[^0-9]/g, ''));
             setError(null);
@@ -439,20 +536,6 @@ function AddDateForm({
           {notice}
         </Text>
       ) : null}
-
-      <SketchCalendarModal
-        visible={calendarOpen}
-        initialStart={startDate}
-        initialEnd={endDate}
-        queuedDates={queuedDates}
-        onConfirm={(nextStart, nextEnd) => {
-          setStartDate(nextStart);
-          setEndDate(nextEnd);
-          setError(null);
-          setNotice(null);
-        }}
-        onClose={() => setCalendarOpen(false)}
-      />
     </View>
   );
 }
@@ -619,15 +702,20 @@ function QueueLedger({
 
 function PaceCard({
   state,
+  expanded,
   onDelayFocus,
+  onDelayBlur,
 }: {
   state: PcareState;
+  expanded: boolean;
   onDelayFocus?: () => void;
+  onDelayBlur?: () => void;
 }) {
   const [delayText, setDelayText] = useState(() =>
     formatDelaySeconds(state.delayMs),
   );
   const editingDelayRef = useRef(false);
+  const delayInputRef = useRef<ComponentRef<typeof TextInput>>(null);
 
   useEffect(() => {
     if (!editingDelayRef.current) {
@@ -635,11 +723,18 @@ function PaceCard({
     }
   }, [state.delayMs]);
 
-  const commitDelay = () => {
+  const commitDelay = useCallback(() => {
     editingDelayRef.current = false;
     store.setDelay(parseDelaySecondsToMs(delayText));
     setDelayText(formatDelaySeconds(store.get().delayMs));
-  };
+  }, [delayText]);
+
+  useEffect(() => {
+    if (!expanded && editingDelayRef.current) {
+      delayInputRef.current?.blur();
+      commitDelay();
+    }
+  }, [commitDelay, expanded]);
 
   return (
     <View style={styles.paceCard}>
@@ -652,12 +747,17 @@ function PaceCard({
         </View>
         <View style={styles.delayInputWrap}>
           <TextInput
+            ref={delayInputRef}
             accessibilityLabel="Delay in seconds"
             style={styles.delayInput}
             value={delayText}
             onFocus={() => {
               editingDelayRef.current = true;
               onDelayFocus?.();
+            }}
+            onBlur={() => {
+              commitDelay();
+              onDelayBlur?.();
             }}
             onChangeText={(text) => {
               // Allow digits plus a single `.` or `,` decimal separator.
@@ -674,7 +774,12 @@ function PaceCard({
               }
             }}
             onEndEditing={commitDelay}
+            onSubmitEditing={() => {
+              commitDelay();
+              Keyboard.dismiss();
+            }}
             keyboardType="decimal-pad"
+            returnKeyType="done"
             maxLength={6}
             placeholder="3"
             placeholderTextColor={colors.muted}
@@ -722,8 +827,16 @@ const styles = StyleSheet.create({
     borderColor: colors.ink,
     overflow: 'hidden',
   },
+  shellExpandedOverlay: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 20,
+    elevation: 12,
+  },
   shellKeyboard: {
-    maxHeight: '96%',
+    maxHeight: '94%',
   },
   shellSide: {
     flex: 1,
@@ -790,6 +903,27 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+    flexShrink: 1,
+  },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  donePill: {
+    minHeight: 44,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.pill,
+    backgroundColor: colors.tealDeep,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    justifyContent: 'center',
+  },
+  donePillText: {
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.surfacePure,
   },
   heading: {
     fontFamily: fonts.display,

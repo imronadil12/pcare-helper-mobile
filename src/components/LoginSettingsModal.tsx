@@ -39,12 +39,19 @@ type Props = {
 
 export function LoginSettingsModal({ visible, onClose }: Props) {
   const insets = useSafeAreaInsets();
-  const { height: windowHeight } = useWindowDimensions();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const lastOrientationWidthRef = useRef(windowWidth);
   const closedWindowHeightRef = useRef(windowHeight);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
-  if (keyboardHeight === 0) {
+  if (lastOrientationWidthRef.current !== windowWidth) {
+    lastOrientationWidthRef.current = windowWidth;
     closedWindowHeightRef.current = windowHeight;
+  } else if (keyboardHeight === 0) {
+    closedWindowHeightRef.current = Math.max(
+      closedWindowHeightRef.current,
+      windowHeight,
+    );
   }
 
   useEffect(() => {
