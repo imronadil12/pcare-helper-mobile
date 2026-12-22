@@ -1803,4 +1803,91 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal(res.konseling, 515, 'Must read exact Konseling=515 using scrollHead column headers');
 }
 
+// 4x. Client-side DataTables with deleted-row gaps reads highest No. of Poli Konseling (not row count)
+{
+  const clientRows = [
+    ['512', '0001', 'A', 'P', '30', 'Konseling', 'Aplikasi'],
+    ['515', '0002', 'B', 'P', '25', 'Konseling', 'Aplikasi'],
+    ['1', '0003', 'C', 'P', '2', 'Imunisasi (BCG)', 'Bridging PCare'],
+  ];
+  const headerCells = ['No', 'No. KARTU', 'NAMA PESERTA', 'KELAMIN', 'USIA', 'POLI/KEGIATAN', 'SUMBER']
+    .map((t) => ({ innerText: t }));
+  const tableEl = {
+    closest: (sel) => (sel.includes('.dataTables_wrapper') ? riwayatContainer : null),
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes('thead') ? headerCells : []),
+  };
+  const infoEl = { innerText: 'Showing 1 to 3 of 3 entries' };
+  const dateInput = {
+    id: 'txtTglDaftar',
+    value: '07-12-2026',
+    closest: () => ({ innerText: 'Tanggal Pendaftaran' }),
+    dispatchEvent() {},
+  };
+  const jenisSelect = {
+    selectedIndex: 1,
+    options: [
+      { value: 'true', text: 'Kunjungan Sakit' },
+      { value: 'false', text: 'Kunjungan Sehat' },
+    ],
+    dispatchEvent() {},
+  };
+  Object.defineProperty(jenisSelect, 'value', {
+    get() { return this.options[this.selectedIndex].value; },
+    set(v) {
+      const idx = this.options.findIndex((o) => o.value === v);
+      if (idx >= 0) this.selectedIndex = idx;
+    },
+  });
+  const refreshBtn = { innerText: 'Refresh', disabled: false, click() {} };
+  const riwayatContainer = {
+    querySelector(sel) {
+      if (sel === 'table') return tableEl;
+      if (sel.includes('.dataTables_info')) return infoEl;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'table') return [tableEl];
+      if (sel.includes('button')) return [refreshBtn];
+      if (sel.includes('input')) return [dateInput];
+      return [];
+    },
+  };
+  jenisSelect.parentElement = riwayatContainer;
+
+  const h = createEngineHarness(
+    { tanggal: [], dateGoals: {}, initialGoals: {}, paused: true, delayMs: 20, skipped: [] },
+    { initialToken: 'tok-valid', fastTimeout: true },
+  );
+  const fakeJq = (el) => {
+    if (el === tableEl) {
+      return {
+        DataTable: () => ({
+          page: { info: () => ({ page: 0, pages: 1, start: 0, end: 3, length: 15, recordsTotal: 3 }) },
+          rows: () => ({ data: () => ({ toArray: () => clientRows }) }),
+        }),
+      };
+    }
+    return { on() {}, trigger() {}, datepicker() {} };
+  };
+  fakeJq.active = 0;
+  fakeJq.fn = { dataTable: { isDataTable: (el) => el === tableEl } };
+  h.sandbox.jQuery = fakeJq;
+  h.sandbox.$ = fakeJq;
+  const origQueryAll = h.sandbox.document.querySelectorAll;
+  h.sandbox.document.querySelectorAll = (sel) => {
+    if (sel === 'select') return [jenisSelect];
+    return origQueryAll(sel);
+  };
+
+  h.sandbox.PCareCore.checkRiwayat(102, '2026-12-07');
+  const dl = Date.now() + 4000;
+  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatResult' && m.id === 102)) {
+    await wait(40);
+  }
+  const res = h.messages.find((m) => m.type === 'riwayatResult' && m.id === 102);
+  assert.ok(res && res.ok === true);
+  assert.equal(res.konseling, 515, 'Must take latest/highest No. (515) of Poli Konseling, not row count (2)');
+}
+
 console.log('All verification checks passed!');

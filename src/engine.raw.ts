@@ -340,6 +340,73 @@ export const ENGINE_SOURCE = `(() => {
     };
   }
 
+  function readRiwayatHeaders(sec) {
+    const scope = sec.wrapper || sec.container;
+    const tries = [
+      queryAllSafe(scope, '.dataTables_scrollHead thead tr:last-child th, .dataTables_scrollHead thead tr:last-child td'),
+      queryAllSafe(scope, '.dataTables_scrollHead thead th, .dataTables_scrollHead thead td'),
+      queryAllSafe(sec.table, 'thead tr:last-child th, thead tr:last-child td'),
+      queryAllSafe(sec.table, 'thead th, thead td'),
+    ];
+    for (let i = 0; i < tries.length; i++) {
+      const labels = tries[i].map((th) => String(th.innerText || th.textContent || '').trim());
+      if (labels.some(Boolean)) return labels;
+    }
+    return [];
+  }
+
+  function extractLatestKonselingNo(arr, noCol, poliCol) {
+    let maxNo = 0;
+    let count = 0;
+    for (let i = 0; i < arr.length; i++) {
+      const row = arr[i];
+      if (!row) continue;
+      let isK = false;
+      let noVal = null;
+      if (Array.isArray(row)) {
+        const poliCell = poliCol >= 0 && row[poliCol] !== undefined ? row[poliCol] : row[5];
+        const poliStr = String(poliCell !== undefined ? poliCell : row.join(' ')).replace(/<[^>]*>/g, '');
+        isK = /\\bkonseling\\b/i.test(poliStr);
+        if (isK) {
+          const rawNo = String(row[noCol >= 0 ? noCol : 0] || '').replace(/<[^>]*>/g, '');
+          const n = Number(rawNo.replace(/\\D/g, ''));
+          if (Number.isFinite(n) && n > 0) noVal = n;
+        }
+      } else if (typeof row === 'object') {
+        const poliCandidate =
+          (row.poli && (row.poli.nmPoli || row.poli.nama)) ||
+          row.nmPoli ||
+          row.poliKegiatan ||
+          row.kegiatan ||
+          '';
+        isK = poliCandidate
+          ? /\\bkonseling\\b/i.test(String(poliCandidate))
+          : /\\bkonseling\\b/i.test(JSON.stringify(row));
+        if (isK) {
+          const rawNo =
+            row.noUrut !== undefined
+              ? row.noUrut
+              : row.no !== undefined
+                ? row.no
+                : row.nomor !== undefined
+                  ? row.nomor
+                  : row.noAntrian !== undefined
+                    ? row.noAntrian
+                    : row.urut;
+          const n = Number(String(rawNo !== undefined ? rawNo : '').replace(/\\D/g, ''));
+          if (Number.isFinite(n) && n > 0) noVal = n;
+        }
+      } else if (typeof row === 'string') {
+        isK = /\\bkonseling\\b/i.test(row);
+      }
+      if (isK) {
+        count += 1;
+        if (noVal !== null && noVal > maxNo) maxNo = noVal;
+      }
+    }
+    return maxNo > 0 ? maxNo : count;
+  }
+
   function readRiwayatSummary() {
     const sec = findRiwayatSection();
     if (!sec) return null;
@@ -357,6 +424,9 @@ export const ENGINE_SOURCE = `(() => {
       ? String(sec.infoEl.innerText || sec.infoEl.textContent || '').trim()
       : '';
     const infoTotal = parseInfoTotal(infoText);
+    const headers = sec.table ? readRiwayatHeaders(sec) : [];
+    const noCol = Math.max(0, headers.findIndex((h) => /^no\\.?$/i.test(h)));
+    const poliCol = headers.findIndex((h) => /poli|kegiatan/i.test(h));
 
     let total = null;
     let konseling = null;
@@ -379,17 +449,7 @@ export const ENGINE_SOURCE = `(() => {
             if (total === 0 && !(infoTotal > 0)) {
               konseling = 0;
             } else if (total !== null && total > 0 && arr.length >= total) {
-              let kCount = 0;
-              for (let i = 0; i < arr.length; i++) {
-                const rowText =
-                  typeof arr[i] === 'string'
-                    ? arr[i]
-                    : Array.isArray(arr[i])
-                      ? arr[i].join(' ')
-                      : JSON.stringify(arr[i] || '');
-                if (/\\bkonseling\\b/i.test(rowText)) kCount += 1;
-              }
-              konseling = kCount;
+              konseling = extractLatestKonselingNo(arr, noCol, poliCol);
             }
           }
         } else if (existingDt.kind === 'v9') {
@@ -403,12 +463,7 @@ export const ENGINE_SOURCE = `(() => {
             if (total === 0 && !(infoTotal > 0)) {
               konseling = 0;
             } else if (total !== null && total > 0 && arr.length >= total) {
-              let kCount = 0;
-              for (let i = 0; i < arr.length; i++) {
-                const rowText = Array.isArray(arr[i]) ? arr[i].join(' ') : JSON.stringify(arr[i] || '');
-                if (/\\bkonseling\\b/i.test(rowText)) kCount += 1;
-              }
-              konseling = kCount;
+              konseling = extractLatestKonselingNo(arr, noCol, poliCol);
             }
           }
         }
@@ -438,8 +493,8 @@ export const ENGINE_SOURCE = `(() => {
       }
     }
 
-    // For server-side paginated tables, also detect exact Konseling total when the
-    // visible page shows the end of Konseling (followed by next Poli starting at No=1, or final entry).
+    // For server-side paginated tables, detect the latest Konseling No. when the
+    // visible page shows the end of Konseling (followed by another Poli, or final entry).
     if (konseling === null && sec.table && total !== null && total > 0) {
       const visible = parseRiwayatVisibleRows(sec);
       const endRangeMatch = /(?:to|sampai)\\s+([\\d.,]+)\\s+(?:of|dari)\\s+([\\d.,]+)/i.exec(infoText);
@@ -448,15 +503,19 @@ export const ENGINE_SOURCE = `(() => {
         Number(endRangeMatch[1].replace(/[.,]/g, '')) === total &&
         Number(endRangeMatch[2].replace(/[.,]/g, '')) === total
       );
+      let maxKNo = 0;
+      let sawEndOfKonseling = false;
       for (let i = 0; i < visible.length; i++) {
         if (visible[i].isKonseling && visible[i].no !== null) {
+          if (visible[i].no > maxKNo) maxKNo = visible[i].no;
           const next = visible[i + 1];
-          const nextStartsNewGroup = !!(next && !next.isKonseling && next.no === 1);
-          if (nextStartsNewGroup || (showingLastOverall && i === visible.length - 1)) {
-            konseling = visible[i].no;
-            break;
+          if ((next && !next.isKonseling) || (showingLastOverall && i === visible.length - 1)) {
+            sawEndOfKonseling = true;
           }
         }
+      }
+      if (sawEndOfKonseling && maxKNo > 0) {
+        konseling = maxKNo;
       }
     }
 
@@ -568,14 +627,7 @@ export const ENGINE_SOURCE = `(() => {
 
   function parseRiwayatVisibleRows(sec) {
     if (!sec.table) return [];
-    const scope = sec.wrapper || sec.container;
-    let headers = queryAllSafe(scope, '.dataTables_scrollHead thead th, .dataTables_scrollHead thead td')
-      .map((th) => String(th.innerText || th.textContent || '').trim());
-    if (!headers.some(Boolean)) {
-      headers = queryAllSafe(sec.table, 'thead th, thead td').map((th) =>
-        String(th.innerText || th.textContent || '').trim(),
-      );
-    }
+    const headers = readRiwayatHeaders(sec);
     let noCol = headers.findIndex((h) => /^no\\.?$/i.test(h));
     if (noCol < 0) noCol = 0;
     const poliCol = headers.findIndex((h) => /poli|kegiatan/i.test(h));
@@ -744,13 +796,17 @@ export const ENGINE_SOURCE = `(() => {
     // Fast path: if the already-loaded page ends Konseling before another Poli starts.
     if (firstPageRows.length > 0) {
       let lastK0 = -1;
+      let maxKNo0 = 0;
       for (let i = 0; i < firstPageRows.length; i++) {
-        if (firstPageRows[i].isKonseling) lastK0 = i;
+        if (firstPageRows[i].isKonseling) {
+          lastK0 = i;
+          if (firstPageRows[i].no !== null && firstPageRows[i].no > maxKNo0) {
+            maxKNo0 = firstPageRows[i].no;
+          }
+        }
       }
       if (lastK0 >= 0 && lastK0 < firstPageRows.length - 1) {
-        return firstPageRows[lastK0].no !== null
-          ? firstPageRows[lastK0].no
-          : meta0.start + lastK0 + 1;
+        return maxKNo0 > 0 ? maxKNo0 : meta0.start + lastK0 + 1;
       }
     }
 
@@ -776,14 +832,17 @@ export const ENGINE_SOURCE = `(() => {
       if (!rows.length) break;
 
       let lastKIdx = -1;
+      let maxKNo = 0;
       for (let i = 0; i < rows.length; i++) {
-        if (rows[i].isKonseling) lastKIdx = i;
+        if (rows[i].isKonseling) {
+          lastKIdx = i;
+          if (rows[i].no !== null && rows[i].no > maxKNo) maxKNo = rows[i].no;
+        }
       }
 
       if (lastKIdx >= 0) {
         bestKonselingPage = targetPage;
-        bestKonselingNo =
-          rows[lastKIdx].no !== null ? rows[lastKIdx].no : meta.start + lastKIdx + 1;
+        bestKonselingNo = maxKNo > 0 ? maxKNo : meta.start + lastKIdx + 1;
         if (lastKIdx < rows.length - 1 || targetPage + 1 >= highestNoKonselingPage) {
           return bestKonselingNo;
         }
@@ -816,13 +875,16 @@ export const ENGINE_SOURCE = `(() => {
         if (!meta || meta.page !== mid) break;
         const rows = parseRiwayatVisibleRows(sec);
         let lastKIdx = -1;
+        let maxKNo = 0;
         for (let i = 0; i < rows.length; i++) {
-          if (rows[i].isKonseling) lastKIdx = i;
+          if (rows[i].isKonseling) {
+            lastKIdx = i;
+            if (rows[i].no !== null && rows[i].no > maxKNo) maxKNo = rows[i].no;
+          }
         }
         if (lastKIdx >= 0) {
           bestKonselingPage = mid;
-          bestKonselingNo =
-            rows[lastKIdx].no !== null ? rows[lastKIdx].no : meta.start + lastKIdx + 1;
+          bestKonselingNo = maxKNo > 0 ? maxKNo : meta.start + lastKIdx + 1;
           if (lastKIdx < rows.length - 1) return bestKonselingNo;
           lo = mid;
         } else {
