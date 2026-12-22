@@ -719,6 +719,11 @@ export function PcareScreen() {
     (state.autoLoginEnabled && hasSavedLogin) ||
     siteMode === 'desktop' ||
     addressBarVisible;
+  const needsReloadHint =
+    loadError ||
+    statusText === 'Refresh page required' ||
+    statusText.startsWith('Solve the human check') ||
+    statusText.startsWith('Failed');
 
   return (
     <View
@@ -773,6 +778,28 @@ export function PcareScreen() {
             onPress={state.paused ? handleStart : handlePause}
             style={styles.primaryAction}
           />
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Reload PCARE page"
+            accessibilityHint="Manually reloads the page if it gets stuck"
+            hitSlop={4}
+            onPress={handleReload}
+            style={({ pressed }) => [
+              styles.toolsButton,
+              isPhoneLandscape && styles.toolsButtonCompact,
+              needsReloadHint && styles.reloadButtonAlert,
+              pressed && styles.utilityPressed,
+            ]}
+          >
+            <Text
+              style={[
+                styles.reloadIconText,
+                needsReloadHint && styles.reloadIconAlert,
+              ]}
+            >
+              ↻
+            </Text>
+          </Pressable>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Tools menu"
@@ -1359,6 +1386,18 @@ const styles = StyleSheet.create({
   },
   toolsButtonActive: {
     backgroundColor: colors.ink,
+  },
+  reloadButtonAlert: {
+    backgroundColor: colors.amberSoft,
+    borderColor: colors.amberBorder,
+  },
+  reloadIconText: {
+    fontFamily: fonts.mono,
+    fontSize: 19,
+    color: colors.ink,
+  },
+  reloadIconAlert: {
+    color: colors.amberInk,
   },
   moreDots: {
     flexDirection: 'row',
