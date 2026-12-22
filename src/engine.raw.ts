@@ -453,12 +453,12 @@ export const ENGINE_SOURCE = `(() => {
 
   function forceCheck(r) {
     if (!r) return false;
+    if (r.checked && !r.disabled) return true;
     if (r.disabled) {
       r.disabled = false;
       r.removeAttribute('disabled');
     }
     r.click();
-    r.dispatchEvent(new Event('change', { bubbles: true }));
     if (!r.checked) {
       const row = r.closest('label') ||
         (r.id ? document.querySelector('label[for="' + escapeCss(r.id) + '"]') : null);
@@ -480,7 +480,6 @@ export const ENGINE_SOURCE = `(() => {
       const s = document.querySelector('input[name="kunjSakitF"][value="false"]');
       if (s && !s.disabled) {
         if (!s.checked) s.click();
-        s.dispatchEvent(new Event('change', { bubbles: true }));
         out.sehat = !!s.checked;
         if (out.sehat) break;
       }
@@ -508,10 +507,15 @@ export const ENGINE_SOURCE = `(() => {
       if (abortReason) return out;
       const sel = document.getElementById('poli');
       if (sel && !sel.disabled && sel.querySelector("option[value='021']")) {
+        if (sel.value === '021') {
+          out.poli = true;
+          return out;
+        }
         sel.value = '021';
-        sel.dispatchEvent(new Event('change', { bubbles: true }));
         if (window.jQuery) {
           try { window.jQuery(sel).trigger('change'); } catch (e) {}
+        } else {
+          sel.dispatchEvent(new Event('change', { bubbles: true }));
         }
         await sleep(20);
         if (sel.value === '021') {
@@ -562,9 +566,19 @@ export const ENGINE_SOURCE = `(() => {
     return false;
   }
 
-  function isAjaxBusy() {
+  function getAjaxActive() {
     const jq = window.jQuery || window.$;
-    return !!(jq && typeof jq.active === 'number' && jq.active > 0);
+    return jq && typeof jq.active === 'number' && jq.active > 0 ? jq.active : 0;
+  }
+
+  /** Waits (bounded) only for AJAX calls started above baseline, never blocking on stuck background polls. */
+  async function waitAjaxDelta(baseline, timeoutMs) {
+    const dl = Date.now() + (timeoutMs || 2500);
+    while (Date.now() < dl) {
+      if (abortReason) return;
+      if (getAjaxActive() <= baseline) return;
+      await sleep(50);
+    }
   }
 
   async function waitSimpanButton(timeoutMs) {
@@ -614,8 +628,8 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   // ---- success waiter (handles NIK modal + Antrean confirm + alerts/modals concurrently) ----
-  async function waitSuccess(btn) {
-    const dl = Date.now() + 20000;
+  async function waitSuccess(btn, preSaveAjax) {
+    const dl = Date.now() + 15000;
     let lastNikClick = 0;
     let lastAntreanClick = 0;
     let lastOpenModalText = '';
@@ -689,7 +703,7 @@ export const ENGINE_SOURCE = `(() => {
     const tkpEl = document.getElementById('tkp50') || findPromotifRadio();
     const sFlag = sehatEl && sehatEl.checked ? '1' : '0';
     const tFlag = tkpEl && tkpEl.checked ? '1' : '0';
-    const aFlag = isAjaxBusy() ? '1' : '0';
+    const aFlag = (preSaveAjax || 0) + '>' + getAjaxActive();
     const bFlag = btn && isVisible(btn) && !isButtonDisabled(btn) ? '1' : '0';
     return { ok: false, reason: 'No alert p:' + poliVal + ' s:' + sFlag + ' t:' + tFlag + ' a:' + aFlag + ' b:' + bFlag };
   }
@@ -827,6 +841,7 @@ export const ENGINE_SOURCE = `(() => {
           status('Found ✓');
 
           clean();
+          const baseAjax = getAjaxActive();
           const opts = await fastOptions();
           if (abortReason === 'paused') {
             abortReason = null;
@@ -841,6 +856,8 @@ export const ENGINE_SOURCE = `(() => {
           if (!opts.poli) throw new Error('Poli 021 not selected');
           status('Options ✓');
 
+          // Wait only for AJAX started by fastOptions (never blocked by persistent background polls).
+          await waitAjaxDelta(baseAjax, 2500);
           // Only clear visible alerts so hidden static alert containers remain in the DOM.
           [...document.querySelectorAll('.alert, .notify')].filter(isVisible).forEach((el) => el.remove());
           const btn = await waitSimpanButton(3000);
@@ -858,14 +875,16 @@ export const ENGINE_SOURCE = `(() => {
           const poliCheck = document.getElementById('poli');
           if (poliCheck && !poliCheck.disabled && poliCheck.value !== '021' && poliCheck.querySelector("option[value='021']")) {
             poliCheck.value = '021';
-            poliCheck.dispatchEvent(new Event('change', { bubbles: true }));
             if (window.jQuery) {
               try { window.jQuery(poliCheck).trigger('change'); } catch (e) {}
+            } else {
+              poliCheck.dispatchEvent(new Event('change', { bubbles: true }));
             }
-            await sleep(100);
+            await waitAjaxDelta(baseAjax, 1500);
           }
-          // Let form change/AJAX handlers settle before pressing Simpan.
-          await sleep(200);
+          // Let form change handlers settle before pressing Simpan.
+          await sleep(300);
+          const preSaveAjax = getAjaxActive();
           status('Saving…');
           if (typeof btn.focus === 'function') {
             try { btn.focus(); } catch (e) {}
@@ -878,7 +897,7 @@ export const ENGINE_SOURCE = `(() => {
           }
           btn.click();
 
-          const saveOutcome = await waitSuccess(btn);
+          const saveOutcome = await waitSuccess(btn, preSaveAjax);
           if (saveOutcome.aborted) {
             if (abortReason === 'paused') {
               abortReason = null;

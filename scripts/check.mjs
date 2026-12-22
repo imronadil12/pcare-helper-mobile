@@ -1006,8 +1006,17 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       },
     },
   );
-  // Simulate a persistent/background jQuery AJAX counter (like PCARE notification polling).
-  const jq = () => ({ trigger() {} });
+  // Simulate a persistent background jQuery AJAX counter (= 1) PLUS a fastOptions AJAX (= 2).
+  let poliChangeCount = 0;
+  const jq = (el) => ({
+    trigger(ev) {
+      if (el === h.elements.poli && ev === 'change') {
+        poliChangeCount += 1;
+        jq.active = 2;
+        setTimeout(() => { jq.active = 1; }, 120);
+      }
+    },
+  });
   jq.active = 1;
   h.sandbox.jQuery = jq;
   const hiddenBtn = {
@@ -1021,6 +1030,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     disabled: false,
     focus() { focused = true; },
     click() {
+      assert.equal(jq.active, 1, 'Must wait for fastOptions AJAX delta (2->1) without blocking on baseline 1');
+      assert.equal(poliChangeCount, 1, 'Must fire #poli change only once');
       visibleClicked = true;
       h.alerts.push({ innerText: 'Berhasil disimpan', remove() { h.alerts.length = 0; } });
     },
