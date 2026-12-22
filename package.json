@@ -1,6 +1,6 @@
 {
   "name": "pcare-helper",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "main": "index.ts",
   "dependencies": {
     "@expo-google-fonts/delicious-handrawn": "^0.4.2",

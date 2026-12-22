@@ -2,7 +2,7 @@
   "expo": {
     "name": "PCARE Helper",
     "slug": "pcare-helper",
-    "version": "1.0.2",
+    "version": "1.0.3",
     "orientation": "default",
     "platforms": [
       "android",
@@ -23,7 +23,7 @@
     },
     "android": {
       "package": "com.pcarehelper.app",
-      "versionCode": 4,
+      "versionCode": 5,
       "adaptiveIcon": {
         "backgroundColor": "#F4EDE0",
         "foregroundImage": "./assets/android-icon-foreground.png",
