@@ -1226,4 +1226,55 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.pause();
 }
 
+// 4r. Inactive-participant Bootbox ("Peserta ini tidak aktif") dismisses via OK and skips card
+//     even when participant labels/radio populated and Turnstile reset to empty underneath.
+{
+  let okClicked = false;
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'tok-valid',
+      onSearchClick({ searchClicks, radio, modals, turnstileInput }) {
+        if (searchClicks === 1) {
+          // Exact live PCARE behavior: populates card/name + enables radio + resets Turnstile + opens Bootbox!
+          radio.disabled = false;
+          turnstileInput.value = '';
+          modals.push({
+            className: 'bootbox modal fade in',
+            innerText: 'Peserta ini tidak aktif. Keterangan: PHK / DIBERHENTIKAN',
+            querySelector(sel) {
+              if (sel.includes('.btn-primary')) {
+                return { click() { okClicked = true; modals.length = 0; } };
+              }
+              return null;
+            },
+            remove() { modals.length = 0; },
+          });
+        } else {
+          turnstileInput.value = 'tok-valid-2';
+          radio.disabled = false;
+        }
+      },
+    },
+  );
+  h.sandbox.PCareCore.start();
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && h.state.tanggal.length > 0) {
+    await wait(50);
+  }
+  assert.equal(okClicked, true, 'Must click OK on inactive-participant Bootbox modal');
+  assert.equal(h.state.skipped.length, 1, 'Inactive card must be added to skipped');
+  assert.equal(h.state.skipped[0], '0001234567891');
+  assert.equal(h.getSaveClicks(), 1, 'Must proceed to next active card and save it');
+  assert.equal(h.state.tanggal.length, 0);
+  h.sandbox.PCareCore.pause();
+}
+
 console.log('All verification checks passed!');

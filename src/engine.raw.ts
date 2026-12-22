@@ -181,7 +181,8 @@ export const ENGINE_SOURCE = `(() => {
   const CAPTCHA_OK_RE = /BERHASIL|SUKSES|SUCCESS|TERVERIFIKASI|VERIFIED/i;
   const REFRESH_TEXT_RE = /REFRESH|MUAT ULANG|RELOAD|SESI HABIS|SESSION EXPIRED|HALAMAN.*KADALUARSA|KADALUARSA.*HALAMAN/i;
   const BLOCKED_ALERT_RE = /TIDAK|ERROR|GAGAL|NOT FOUND|DUPLIKAT|SUDAH TERDAFTAR|SUDAH DILAYANI/;
-  const BLOCKED_MODAL_RE = /TIDAK TERDAFTAR|TIDAK AKTIF|NON AKTIF|TIDAK DITEMUKAN|TIDAK DIKENAL|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT/i;
+  const BLOCKED_MODAL_RE = /TIDAK TERDAFTAR|TIDAK AKTIF|NON[\\s-]*AKTIF|TIDAK DITEMUKAN|TIDAK DIKENAL|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT|PHK|DIBERHENTIKAN|MENINGGAL|TUNGGAKAN/i;
+  const INFO_BANNER_RE = /SKRINING RIWAYAT KESEHATAN|TINDAK LANJUT SKRINING/i;
   const CAPTCHA_MODAL_SEL = '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, .ui-dialog, [role="dialog"]';
   const TURNSTILE_WIDGET_SEL = '.cf-turnstile, iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]';
   const RECAPTCHA_WIDGET_SEL = '.g-recaptcha, iframe[src*="recaptcha"]';
@@ -308,6 +309,33 @@ export const ENGINE_SOURCE = `(() => {
     return { pending: false, modal: null, hasWidget: false, token: '' };
   }
 
+  function findBlockedModal() {
+    return queryAllSafe(document, '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, [role="dialog"]')
+      .find((m) =>
+        isVisible(m) &&
+        !isCaptchaContainer(m) &&
+        !REFRESH_TEXT_RE.test(m.innerText || m.textContent || '') &&
+        BLOCKED_MODAL_RE.test((m.innerText || m.textContent || '').toUpperCase()),
+      ) || null;
+  }
+
+  function dismissBlockedModal(modal) {
+    if (!modal) return;
+    const okBtn =
+      modal.querySelector &&
+      modal.querySelector(
+        'button[data-bb-handler="ok"], .bootbox-accept, .btn-primary, .btn-default, .swal2-confirm, .close',
+      );
+    if (okBtn && typeof okBtn.click === 'function') {
+      try { okBtn.click(); } catch (e) {}
+    }
+    try { modal.remove(); } catch (e) {}
+    [...document.querySelectorAll('.modal-backdrop')].forEach((b) => {
+      try { b.remove(); } catch (e) {}
+    });
+    document.body.classList.remove('modal-open');
+  }
+
   // ---- search waiter (CAPTCHA + blocked-number detection) ----
   async function waitSearch(num, prevCard) {
     // #btnCariPeserta was just clicked; wait before retrying unless a CAPTCHA finishes.
@@ -323,19 +351,8 @@ export const ENGINE_SOURCE = `(() => {
         return 'navigated';
       }
 
-      const captcha = getCaptchaState(rejectedToken);
-
-      if (!captcha.modal) {
-        const found = isParticipantFound(num);
-        if (found.ok) return 'ok';
-        const radios = queryAllSafe(document, 'input[name="kunjSakitF"]');
-        const radioEnabled = radios.length
-          ? radios.some((r) => !r.disabled)
-          : !!(document.querySelector('input[name="kunjSakitF"]') && !document.querySelector('input[name="kunjSakitF"]').disabled);
-        const curCard = found.card.replace(/\\D/g, '');
-        if (radioEnabled && curCard && curCard !== prevCard) return 'ok';
-      }
-
+      // Check alerts and blocked-participant modals BEFORE accepting found.ok:
+      // PCARE populates participant labels even for inactive (PHK/DIBERHENTIKAN) cards.
       const alertEls = [...document.querySelectorAll('.alert, .notify')].filter(isVisible);
       let sawNewCaptchaAlert = false;
       let sawRefreshAlert = false;
@@ -343,7 +360,7 @@ export const ENGINE_SOURCE = `(() => {
       const nonCaptchaTexts = [];
       alertEls.forEach((el) => {
         const text = (el.innerText || '').trim();
-        if (!text) return;
+        if (!text || INFO_BANNER_RE.test(text)) return;
         if (REFRESH_TEXT_RE.test(text)) {
           if (CAPTCHA_TEXT_RE.test(text)) sawCaptchaRefreshAlert = true;
           else sawRefreshAlert = true;
@@ -364,7 +381,9 @@ export const ENGINE_SOURCE = `(() => {
 
       const joined = nonCaptchaTexts.join(' | ').toUpperCase();
       if (BLOCKED_ALERT_RE.test(joined)) {
-        alertEls.forEach((el) => el.remove());
+        alertEls.forEach((el) => {
+          if (!INFO_BANNER_RE.test(el.innerText || '')) el.remove();
+        });
         return 'blocked';
       }
 
@@ -374,17 +393,23 @@ export const ENGINE_SOURCE = `(() => {
         return 'refresh';
       }
 
-      const blocking = [...document.querySelectorAll('.modal.in, .modal.show, .bootbox')]
-        .find((m) =>
-          !(isVisible(m) && isCaptchaContainer(m)) &&
-          !REFRESH_TEXT_RE.test(m.innerText || m.textContent || '') &&
-          BLOCKED_MODAL_RE.test((m.innerText || '').toUpperCase()),
-        );
+      const blocking = findBlockedModal();
       if (blocking) {
-        blocking.remove();
-        [...document.querySelectorAll('.modal-backdrop')].forEach((b) => b.remove());
-        document.body.classList.remove('modal-open');
+        dismissBlockedModal(blocking);
         return 'blocked';
+      }
+
+      const captcha = getCaptchaState(rejectedToken);
+
+      if (!captcha.modal) {
+        const found = isParticipantFound(num);
+        if (found.ok) return 'ok';
+        const radios = queryAllSafe(document, 'input[name="kunjSakitF"]');
+        const radioEnabled = radios.length
+          ? radios.some((r) => !r.disabled)
+          : !!(document.querySelector('input[name="kunjSakitF"]') && !document.querySelector('input[name="kunjSakitF"]').disabled);
+        const curCard = found.card.replace(/\\D/g, '');
+        if (radioEnabled && curCard && curCard !== prevCard) return 'ok';
       }
 
       if (captcha.pending || sawNewCaptchaAlert) {
@@ -653,11 +678,21 @@ export const ENGINE_SOURCE = `(() => {
 
   /** Waits if Turnstile/CAPTCHA reset after search so Simpan isn't sent with an empty token. */
   async function waitCaptchaBeforeSave() {
+    const preBlocked = findBlockedModal();
+    if (preBlocked) {
+      dismissBlockedModal(preBlocked);
+      return 'blocked';
+    }
     if (!getCaptchaState(null).pending) return 'ok';
     const startedAt = Date.now();
     status('Verifying check…');
     while (true) {
       if (abortReason) return abortReason;
+      const lateBlocked = findBlockedModal();
+      if (lateBlocked) {
+        dismissBlockedModal(lateBlocked);
+        return 'blocked';
+      }
       if (!getCaptchaState(null).pending) {
         // Brief settle for Turnstile's callback to update page state.
         await sleep(350);
@@ -680,7 +715,7 @@ export const ENGINE_SOURCE = `(() => {
     while (Date.now() < dl) {
       if (abortReason) return { ok: false, aborted: true, reason: abortReason };
 
-      const texts = visibleAlerts();
+      const texts = visibleAlerts().filter((t) => !INFO_BANNER_RE.test(t));
       if (texts.length) {
         if (texts.some(isSaveSuccessText)) return { ok: true };
         if (texts.some((t) => REFRESH_TEXT_RE.test(t))) return { ok: false, refresh: true };
@@ -944,6 +979,20 @@ export const ENGINE_SOURCE = `(() => {
           }
           if (preSaveCaptcha === 'skipped') {
             abortReason = null;
+            continue;
+          }
+          if (preSaveCaptcha === 'blocked') {
+            const latest = await getState();
+            const latestSkipped = latest.skipped || [];
+            if (latestSkipped.indexOf(num) === -1) {
+              await set('skipped', JSON.stringify([...latestSkipped, num]));
+            }
+            pendingNumber = null;
+            reusedLoaded = false;
+            lastLoadedDate = null;
+            consecutiveFails = 0;
+            status('Skipped blocked ' + num);
+            await waitDelay(delay, 'Skipped');
             continue;
           }
           // Let form change handlers settle before pressing Simpan.
