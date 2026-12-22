@@ -158,6 +158,7 @@ export const ENGINE_SOURCE = `(() => {
   const CAPTCHA_TEXT_RE = /CAPTCHA|TURNSTILE|CLOUDFLARE|RECAPTCHA|HUMAN|ROBOT|BUKAN ROBOT|VERIFIKASI KEAMANAN|VERIFIKASI PENGUNJUNG|VERIFY YOU ARE HUMAN|CHALLENGE/i;
   const CAPTCHA_FAIL_RE = /TIDAK|GAGAL|ERROR|INVALID|EXPIRED|KADALUARSA|BELUM|KOSONG|REQUIRED|MISSING|FAILED/i;
   const CAPTCHA_OK_RE = /BERHASIL|SUKSES|SUCCESS|TERVERIFIKASI|VERIFIED/i;
+  const REFRESH_TEXT_RE = /REFRESH|MUAT ULANG|RELOAD|SESI HABIS|SESSION EXPIRED|HALAMAN.*KADALUARSA|KADALUARSA.*HALAMAN/i;
   const BLOCKED_ALERT_RE = /TIDAK|ERROR|GAGAL|NOT FOUND|DUPLIKAT|SUDAH TERDAFTAR|SUDAH DILAYANI/;
   const BLOCKED_MODAL_RE = /TIDAK TERDAFTAR|TIDAK AKTIF|NON AKTIF|TIDAK DITEMUKAN|TIDAK DIKENAL|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT/i;
   const CAPTCHA_MODAL_SEL = '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, .ui-dialog, [role="dialog"]';
@@ -313,10 +314,15 @@ export const ENGINE_SOURCE = `(() => {
 
       const alertEls = [...document.querySelectorAll('.alert, .notify')].filter(isVisible);
       let sawNewCaptchaAlert = false;
+      let sawRefreshAlert = false;
       const nonCaptchaTexts = [];
       alertEls.forEach((el) => {
         const text = (el.innerText || '').trim();
         if (!text) return;
+        if (REFRESH_TEXT_RE.test(text)) {
+          sawRefreshAlert = true;
+          return;
+        }
         if (CAPTCHA_TEXT_RE.test(text)) {
           const isFailureOrPrompt = CAPTCHA_FAIL_RE.test(text) || !CAPTCHA_OK_RE.test(text);
           if (isFailureOrPrompt && !el.__pcareSeenCaptcha) {
@@ -327,6 +333,7 @@ export const ENGINE_SOURCE = `(() => {
         }
         nonCaptchaTexts.push(text);
       });
+      if (sawRefreshAlert) return 'refresh';
 
       const joined = nonCaptchaTexts.join(' | ').toUpperCase();
       if (BLOCKED_ALERT_RE.test(joined)) {
@@ -334,9 +341,16 @@ export const ENGINE_SOURCE = `(() => {
         return 'blocked';
       }
 
+      const openSearchModals = queryAllSafe(document, '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert')
+        .filter((m) => isVisible(m) && !isCaptchaContainer(m));
+      if (openSearchModals.some((m) => REFRESH_TEXT_RE.test(m.innerText || m.textContent || ''))) {
+        return 'refresh';
+      }
+
       const blocking = [...document.querySelectorAll('.modal.in, .modal.show, .bootbox')]
         .find((m) =>
           !(isVisible(m) && isCaptchaContainer(m)) &&
+          !REFRESH_TEXT_RE.test(m.innerText || m.textContent || '') &&
           BLOCKED_MODAL_RE.test((m.innerText || '').toUpperCase()),
         );
       if (blocking) {
@@ -605,6 +619,7 @@ export const ENGINE_SOURCE = `(() => {
       const texts = visibleAlerts();
       if (texts.length) {
         if (texts.some(isSaveSuccessText)) return { ok: true };
+        if (texts.some((t) => REFRESH_TEXT_RE.test(t))) return { ok: false, refresh: true };
         const errText = texts.find((t) => !CAPTCHA_TEXT_RE.test(t) && SAVE_FAIL_RE.test(t));
         if (errText) return { ok: false, reason: 'Alert: ' + errText };
       }
@@ -640,6 +655,7 @@ export const ENGINE_SOURCE = `(() => {
         if (!mText || /antrean online/i.test(mText)) continue;
         lastOpenModalText = mText;
         if (isSaveSuccessText(mText)) return { ok: true };
+        if (REFRESH_TEXT_RE.test(mText)) return { ok: false, refresh: true };
         if (/GAGAL|ERROR|TIDAK DAPAT|TIDAK VALID|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT/i.test(mText)) {
           return { ok: false, reason: 'Modal: ' + mText };
         }
@@ -669,6 +685,14 @@ export const ENGINE_SOURCE = `(() => {
     const aFlag = isAjaxBusy() ? '1' : '0';
     const bFlag = btn && isVisible(btn) && !isButtonDisabled(btn) ? '1' : '0';
     return { ok: false, reason: 'No alert p:' + poliVal + ' s:' + sFlag + ' t:' + tFlag + ' a:' + aFlag + ' b:' + bFlag };
+  }
+
+  async function waitForRefresh() {
+    status('Refresh page required');
+    while (!abortReason) {
+      await sleep(250);
+    }
+    return abortReason;
   }
 
   // ---- main loop ----
@@ -766,6 +790,16 @@ export const ENGINE_SOURCE = `(() => {
             abortReason = null;
             continue;
           }
+          if (searchResult === 'refresh') {
+            const action = await waitForRefresh();
+            if (action === 'paused') {
+              abortReason = null;
+              status('PAUSED');
+              return;
+            }
+            abortReason = null;
+            continue;
+          }
           if (searchResult === 'blocked') {
             // Re-read fresh state so concurrent UI edits (e.g. Clear skipped) aren't clobbered.
             const latest = await getState();
@@ -840,6 +874,16 @@ export const ENGINE_SOURCE = `(() => {
           const saveOutcome = await waitSuccess(btn);
           if (saveOutcome.aborted) {
             if (abortReason === 'paused') {
+              abortReason = null;
+              status('PAUSED');
+              return;
+            }
+            abortReason = null;
+            continue;
+          }
+          if (saveOutcome.refresh) {
+            const action = await waitForRefresh();
+            if (action === 'paused') {
               abortReason = null;
               status('PAUSED');
               return;

@@ -26,6 +26,7 @@ function toneFor(status: string): Tone {
   if (
     upper.includes('PAUSED') ||
     upper.includes('SOLVE THE HUMAN CHECK') ||
+    upper.includes('REFRESH') ||
     upper.includes('LOGIN REQUIRED') ||
     upper.includes('OPEN PENDAFTARAN') ||
     upper.includes('WAITING')

@@ -1100,4 +1100,35 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.pause();
 }
 
+// 4o. Refresh-required alert must NOT mark participant as blocked and holds cleanly until paused
+{
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'valid-tok',
+      onSearchClick({ alerts }) {
+        alerts.push({
+          innerText: 'Error! Token tidak valid, silakan refresh halaman',
+          remove() { alerts.length = 0; },
+        });
+      },
+    },
+  );
+  h.sandbox.PCareCore.start();
+  await wait(300);
+  assert.equal(h.state.skipped.length, 0, 'Refresh alert must not mark participant blocked');
+  assert.equal(h.statuses.at(-1), 'Refresh page required');
+  assert.equal(h.getSearchClicks(), 1, 'Must not keep clicking Search after a refresh alert');
+  h.sandbox.PCareCore.pause();
+  await wait(300);
+  assert.equal(h.statuses.at(-1), 'PAUSED');
+}
+
 console.log('All verification checks passed!');

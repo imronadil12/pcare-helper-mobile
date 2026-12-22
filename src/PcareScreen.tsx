@@ -13,6 +13,7 @@ import {
   Text,
   TextInput,
   useWindowDimensions,
+  Vibration,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -96,7 +97,9 @@ export function PcareScreen() {
   const [webViewKey, setWebViewKey] = useState(0);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [reloadingUpdate, setReloadingUpdate] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const lastUpdateCheckRef = useRef(0);
+  const lastNudgeStatusRef = useRef('');
   const { isUpdatePending } = Updates.useUpdates();
   const [startUrl, setStartUrl] = useState(PCARE_URL);
   const [siteMode, setSiteMode] = useState<'phone' | 'desktop'>('phone');
@@ -472,6 +475,7 @@ export function PcareScreen() {
 
   const handleReload = useCallback(() => {
     setLoadError(false);
+    setStatusText('Reloading…');
     loginScriptReadyRef.current = false;
     markEngineNotReady();
     if (loadError || isWebDevMock) {
@@ -528,6 +532,40 @@ export function PcareScreen() {
     Updates.reloadAsync().catch(() => setReloadingUpdate(false));
   }, [reloadingUpdate]);
 
+  const handleCheckUpdate = useCallback(() => {
+    if (__DEV__ || Platform.OS === 'web' || !Updates.isEnabled || checkingUpdate) return;
+    setCheckingUpdate(true);
+    lastUpdateCheckRef.current = Date.now();
+    Updates.checkForUpdateAsync()
+      .then((res) => {
+        if (res.isAvailable) {
+          setUpdateDismissed(false);
+          return Updates.fetchUpdateAsync();
+        }
+        return undefined;
+      })
+      .catch(() => undefined)
+      .finally(() => setCheckingUpdate(false));
+  }, [checkingUpdate]);
+
+  // Tactile nudge once whenever automation pauses for a human check or page refresh.
+  useEffect(() => {
+    const needsHuman =
+      statusText.startsWith('Solve the human check') ||
+      statusText === 'Refresh page required';
+    if (!needsHuman) {
+      lastNudgeStatusRef.current = '';
+      return;
+    }
+    if (lastNudgeStatusRef.current === statusText || Platform.OS === 'web') return;
+    lastNudgeStatusRef.current = statusText;
+    try {
+      Vibration.vibrate(250);
+    } catch {
+      // Non-critical if device blocks vibration.
+    }
+  }, [statusText]);
+
   // Android hardware back navigates the WebView history first.
   useEffect(() => {
     if (Platform.OS === 'web') return undefined;
@@ -571,13 +609,16 @@ export function PcareScreen() {
           <View style={styles.titleRow}>
             <View style={styles.titleGroup}>
               <Text style={styles.title}>PCARE Helper</Text>
-              <Text
-                style={styles.versionTag}
-                accessibilityLabel={`Version ${APP_VERSION}, build ${APP_BUILD}${otaId ? `, update ${otaId}` : ''}`}
-                numberOfLines={1}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Version ${APP_VERSION}, build ${APP_BUILD}${otaId ? `, update ${otaId}` : ''}. Tap to check for updates.`}
+                hitSlop={6}
+                onPress={handleCheckUpdate}
               >
-                {buildLabel}
-              </Text>
+                <Text style={styles.versionTag} numberOfLines={1}>
+                  {checkingUpdate ? `${buildLabel} · checking…` : buildLabel}
+                </Text>
+              </Pressable>
             </View>
             <StatusChip status={statusText} />
           </View>
@@ -697,6 +738,24 @@ export function PcareScreen() {
           </View>
         </View>
       </View>
+
+      {statusText === 'Refresh page required' ? (
+        <View style={styles.refreshBanner} accessibilityLiveRegion="polite">
+          <View style={styles.updateBannerLeft}>
+            <View style={styles.refreshDot} accessibilityElementsHidden />
+            <Text style={styles.updateBannerText} numberOfLines={1}>
+              PCARE asked to refresh the page
+            </Text>
+          </View>
+          <SketchButton
+            label="↻ Reload"
+            variant="pause"
+            small
+            quiet
+            onPress={handleReload}
+          />
+        </View>
+      ) : null}
 
       {isUpdatePending && !updateDismissed ? (
         <View style={styles.updateBanner} accessibilityLiveRegion="polite">
@@ -1087,6 +1146,28 @@ const styles = StyleSheet.create({
     height: 8,
     borderRadius: radii.pill,
     backgroundColor: colors.tealDeep,
+    flexShrink: 0,
+  },
+  refreshBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    marginHorizontal: spacing.lg,
+    marginBottom: spacing.sm,
+    paddingLeft: spacing.md,
+    paddingRight: spacing.xs,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.md,
+    borderWidth: 1.5,
+    borderColor: colors.amberBorder,
+    backgroundColor: colors.amberSoft,
+  },
+  refreshDot: {
+    width: 8,
+    height: 8,
+    borderRadius: radii.pill,
+    backgroundColor: colors.warning,
     flexShrink: 0,
   },
   updateBannerText: {
