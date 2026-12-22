@@ -149,23 +149,190 @@ export const ENGINE_SOURCE = `(() => {
       .map((el) => (el.innerText || '').trim()).filter(Boolean);
   }
 
-  // ---- search waiter (Turnstile + blocked-number detection) ----
-  async function waitSearch() {
-    let lastClick = 0;
-    for (let i = 0; i < 900; i++) {
-      if (abortReason) return abortReason;
-      const radio = document.querySelector('input[name="kunjSakitF"]');
-      if (radio && !radio.disabled) return 'ok';
+  const CAPTCHA_TEXT_RE = /CAPTCHA|TURNSTILE|CLOUDFLARE|RECAPTCHA|HUMAN|ROBOT|BUKAN ROBOT|VERIFIKASI KEAMANAN|VERIFIKASI PENGUNJUNG|VERIFY YOU ARE HUMAN|CHALLENGE/i;
+  const CAPTCHA_FAIL_RE = /TIDAK|GAGAL|ERROR|INVALID|EXPIRED|KADALUARSA|BELUM|KOSONG|REQUIRED|MISSING|FAILED/i;
+  const CAPTCHA_OK_RE = /BERHASIL|SUKSES|SUCCESS|TERVERIFIKASI|VERIFIED/i;
+  const BLOCKED_ALERT_RE = /TIDAK|ERROR|GAGAL|NOT FOUND|DUPLIKAT|SUDAH TERDAFTAR|SUDAH DILAYANI/;
+  const BLOCKED_MODAL_RE = /TIDAK TERDAFTAR|TIDAK AKTIF|NON AKTIF|TIDAK DITEMUKAN|TIDAK DIKENAL|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT/i;
+  const CAPTCHA_MODAL_SEL = '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, .ui-dialog, [role="dialog"]';
+  const TURNSTILE_WIDGET_SEL = '.cf-turnstile, iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]';
+  const RECAPTCHA_WIDGET_SEL = '.g-recaptcha, iframe[src*="recaptcha"]';
+  const TEXT_CAPTCHA_SEL = '.BDC_CaptchaDiv, iframe[src*="captcha"], iframe[src*="Captcha"], img[src*="BotDetect"], img[src*="captcha"], img[src*="Captcha"], input:not([type="hidden"])[id*="captcha"], input:not([type="hidden"])[id*="Captcha"], input:not([type="hidden"])[name*="captcha"], input:not([type="hidden"])[name*="Captcha"]';
 
-      const joined = visibleAlerts().join(' | ').toUpperCase();
-      if (/TIDAK|ERROR|GAGAL|NOT FOUND|DUPLIKAT|SUDAH TERDAFTAR|SUDAH DILAYANI/.test(joined)) {
-        [...document.querySelectorAll('.alert, .notify')].forEach((el) => el.remove());
+  function isActiveTextCaptcha(el) {
+    if (!isVisible(el)) return false;
+    const idOrName = (el.id || '') + ' ' + (el.name || '');
+    return !/\\bcaptcha(mode|provider)\\b/i.test(idOrName);
+  }
+
+  function queryAllSafe(root, sel) {
+    try {
+      return [...(root || document).querySelectorAll(sel)];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function isVisible(el) {
+    if (!el) return false;
+    if (el.hidden) return false;
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) return false;
+    if (typeof window.getComputedStyle === 'function') {
+      try {
+        const cs = window.getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return false;
+      } catch (e) {}
+    }
+    if (typeof el.getBoundingClientRect === 'function') {
+      const r = el.getBoundingClientRect();
+      if (r && r.width === 0 && r.height === 0) return false;
+    }
+    return true;
+  }
+
+  function isContainerVisible(el) {
+    if (!el) return false;
+    let node = el.type === 'hidden' ? el.parentElement : el;
+    while (node && node !== document.body && node !== document.documentElement) {
+      if (!isVisible(node)) return false;
+      node = node.parentElement;
+    }
+    return true;
+  }
+
+  function isCaptchaContainer(el) {
+    if (!el) return false;
+    const meta = (el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '');
+    if (/captcha|turnstile|recaptcha/i.test(meta)) return true;
+    if (
+      el.querySelector &&
+      (el.querySelector('input[name="cf-turnstile-response"], textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"]') ||
+        el.querySelector(TURNSTILE_WIDGET_SEL) ||
+        el.querySelector(RECAPTCHA_WIDGET_SEL) ||
+        el.querySelector(TEXT_CAPTCHA_SEL))
+    ) {
+      return true;
+    }
+    return CAPTCHA_TEXT_RE.test(el.innerText || el.textContent || '');
+  }
+
+  function findCaptchaModal() {
+    return queryAllSafe(document, CAPTCHA_MODAL_SEL)
+      .find((m) => isVisible(m) && isCaptchaContainer(m)) || null;
+  }
+
+  function readTokenFromInputs(inputs, allowTurnstileGlobal) {
+    for (let i = inputs.length - 1; i >= 0; i--) {
+      const v = String(inputs[i].value || '').trim();
+      if (v) return v;
+    }
+    if (allowTurnstileGlobal && window.turnstile && typeof window.turnstile.getResponse === 'function') {
+      try {
+        const res = window.turnstile.getResponse();
+        if (res) return String(res).trim();
+      } catch (e) {}
+    }
+    return '';
+  }
+
+  function getCaptchaState(rejectedToken) {
+    const modal = findCaptchaModal();
+    if (modal) {
+      const modalInputs = queryAllSafe(
+        modal,
+        'input[name="cf-turnstile-response"], textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"]',
+      );
+      return {
+        pending: true,
+        modal: modal,
+        hasWidget: true,
+        token: readTokenFromInputs(modalInputs, false),
+      };
+    }
+
+    const tsInputs = queryAllSafe(document, 'input[name="cf-turnstile-response"]').filter(isContainerVisible);
+    if (!tsInputs.length && document.querySelector) {
+      const single = document.querySelector('input[name="cf-turnstile-response"]');
+      if (single && isContainerVisible(single)) tsInputs.push(single);
+    }
+    const hasVisibleTs = queryAllSafe(document, TURNSTILE_WIDGET_SEL).some(isVisible);
+    if (tsInputs.length || hasVisibleTs) {
+      const token = readTokenFromInputs(tsInputs, true);
+      const pending = !token || (rejectedToken !== null && token === rejectedToken);
+      return { pending: pending, modal: null, hasWidget: true, token: token };
+    }
+
+    const rcInputs = queryAllSafe(
+      document,
+      'textarea[name="g-recaptcha-response"], input[name="g-recaptcha-response"]',
+    ).filter(isContainerVisible);
+    const hasVisibleRc = queryAllSafe(document, RECAPTCHA_WIDGET_SEL).some(isVisible);
+    if (rcInputs.length || hasVisibleRc) {
+      const token = readTokenFromInputs(rcInputs, false);
+      const pending = !token || (rejectedToken !== null && token === rejectedToken);
+      return { pending: pending, modal: null, hasWidget: true, token: token };
+    }
+
+    if (queryAllSafe(document, TEXT_CAPTCHA_SEL).some(isActiveTextCaptcha)) {
+      return { pending: true, modal: null, hasWidget: true, token: '' };
+    }
+
+    return { pending: false, modal: null, hasWidget: false, token: '' };
+  }
+
+  // ---- search waiter (CAPTCHA + blocked-number detection) ----
+  async function waitSearch(num, prevCard) {
+    // #btnCariPeserta was just clicked; wait before retrying unless a CAPTCHA finishes.
+    let nextClickAt = Date.now() + 15000;
+    let wasCaptchaPending = false;
+    let sawCaptchaWidget = false;
+    let rejectedToken = null;
+    let idleTicks = 0;
+
+    while (true) {
+      if (abortReason) return abortReason;
+      if (!document.getElementById('txtnokartu') || !document.getElementById('btnCariPeserta')) {
+        return 'navigated';
+      }
+
+      const captcha = getCaptchaState(rejectedToken);
+
+      if (!captcha.modal) {
+        const found = isParticipantFound(num);
+        if (found.ok) return 'ok';
+        const radio = document.querySelector('input[name="kunjSakitF"]');
+        const curCard = found.card.replace(/\\D/g, '');
+        if (radio && !radio.disabled && curCard && curCard !== prevCard) return 'ok';
+      }
+
+      const alertEls = [...document.querySelectorAll('.alert, .notify')];
+      let sawNewCaptchaAlert = false;
+      const nonCaptchaTexts = [];
+      alertEls.forEach((el) => {
+        const text = (el.innerText || '').trim();
+        if (!text) return;
+        if (CAPTCHA_TEXT_RE.test(text)) {
+          const isFailureOrPrompt = CAPTCHA_FAIL_RE.test(text) || !CAPTCHA_OK_RE.test(text);
+          if (isFailureOrPrompt && !el.__pcareSeenCaptcha) {
+            el.__pcareSeenCaptcha = true;
+            sawNewCaptchaAlert = true;
+          }
+          return;
+        }
+        nonCaptchaTexts.push(text);
+      });
+
+      const joined = nonCaptchaTexts.join(' | ').toUpperCase();
+      if (BLOCKED_ALERT_RE.test(joined)) {
+        alertEls.forEach((el) => el.remove());
         return 'blocked';
       }
 
       const blocking = [...document.querySelectorAll('.modal.in, .modal.show, .bootbox')]
-        .find((m) => /TIDAK TERDAFTAR|TIDAK AKTIF|NON AKTIF|TIDAK DITEMUKAN|TIDAK DIKENAL|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT/i
-          .test((m.innerText || '').toUpperCase()));
+        .find((m) =>
+          !(isVisible(m) && isCaptchaContainer(m)) &&
+          BLOCKED_MODAL_RE.test((m.innerText || '').toUpperCase()),
+        );
       if (blocking) {
         blocking.remove();
         [...document.querySelectorAll('.modal-backdrop')].forEach((b) => b.remove());
@@ -173,20 +340,39 @@ export const ENGINE_SOURCE = `(() => {
         return 'blocked';
       }
 
-      const token = document.querySelector('input[name="cf-turnstile-response"]');
-      const hasToken = !!(token && (token.value || '').length > 0);
-      if (!hasToken) {
+      if (captcha.pending || sawNewCaptchaAlert) {
+        wasCaptchaPending = true;
+        idleTicks = 0;
+        if (captcha.hasWidget) {
+          sawCaptchaWidget = true;
+          if (sawNewCaptchaAlert) rejectedToken = captcha.token;
+        } else if (sawNewCaptchaAlert) {
+          nextClickAt = Date.now() + 15000;
+        }
         status('Solve the human check…');
-        lastClick = 0;
-      } else if (Date.now() - lastClick > 15000) {
+        await sleep(250);
+        continue;
+      }
+
+      if (wasCaptchaPending && sawCaptchaWidget) {
+        // CAPTCHA just succeeded; give PCARE's callback 2s to load the participant before clicking Search once.
+        wasCaptchaPending = false;
+        sawCaptchaWidget = false;
+        rejectedToken = null;
+        idleTicks = 0;
+        status('Searching…');
+        nextClickAt = Date.now() + 2000;
+      } else if (Date.now() >= nextClickAt) {
         status('Searching…');
         const searchBtn = document.getElementById('btnCariPeserta');
-        if (searchBtn) searchBtn.click();
-        lastClick = Date.now();
+        if (searchBtn && !searchBtn.disabled) searchBtn.click();
+        nextClickAt = Date.now() + 15000;
       }
+
+      idleTicks += 1;
+      if (idleTicks >= 360) return 'timeout';
       await sleep(250);
     }
-    return 'timeout';
   }
 
   // ---- participant verification ----
@@ -321,10 +507,21 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   function clean() {
-    const els = [...document.querySelectorAll('.modal.in, .modal.show, .bootbox, .modal-backdrop')];
+    const modals = [...document.querySelectorAll('.modal.in, .modal.show, .bootbox')];
     let hit = false;
-    els.forEach((el) => { el.remove(); hit = true; });
-    if (hit) document.body.classList.remove('modal-open');
+    let keptCaptcha = false;
+    modals.forEach((el) => {
+      if (isVisible(el) && isCaptchaContainer(el)) {
+        keptCaptcha = true;
+        return;
+      }
+      el.remove();
+      hit = true;
+    });
+    if (!keptCaptcha) {
+      [...document.querySelectorAll('.modal-backdrop')].forEach((b) => { b.remove(); hit = true; });
+      if (hit) document.body.classList.remove('modal-open');
+    }
     return hit;
   }
 
@@ -418,18 +615,21 @@ export const ENGINE_SOURCE = `(() => {
           pendingNumber = num;
           status('Running ' + num);
 
+          const prevCard = ((document.getElementById('lblnokartu') || {}).innerText || '').replace(/\\D/g, '');
           setField('txttanggal', formatTanggal(date));
           setField('txtnokartu', num);
-          const searchBtn = document.getElementById('btnCariPeserta');
-          if (searchBtn) searchBtn.click();
+          if (!findCaptchaModal()) {
+            const searchBtn = document.getElementById('btnCariPeserta');
+            if (searchBtn) searchBtn.click();
+          }
 
-          const searchResult = await waitSearch();
+          const searchResult = await waitSearch(num, prevCard);
           if (searchResult === 'paused') {
             abortReason = null;
             status('PAUSED');
             return;
           }
-          if (searchResult === 'skipped') {
+          if (searchResult === 'skipped' || searchResult === 'navigated') {
             abortReason = null;
             continue;
           }

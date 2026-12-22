@@ -380,17 +380,28 @@ assert.equal(noCaptcha.getClicks(), 1, 'No-captcha login should submit once');
 // ---- 4. Compiled engine sandbox tests ----
 function createEngineHarness(
   initialState,
-  { hasForm = true, failGetStateCount = 0, fastTimeout = false, onMessage } = {},
+  {
+    hasForm = true,
+    failGetStateCount = 0,
+    fastTimeout = false,
+    initialToken = '',
+    preserveCardOnFetch = false,
+    onSearchClick,
+    onMessage,
+  } = {},
 ) {
   const state = structuredClone(initialState);
   const messages = [];
   const statuses = [];
   let fetchCalls = 0;
+  let searchClicks = 0;
   let saveClicks = 0;
   let remainingFailures = failGetStateCount;
 
   const elements = {};
   const alerts = [];
+  const modals = [];
+  const turnstileInput = { value: initialToken };
   const radio = {
     name: 'kunjSakitF',
     value: 'false',
@@ -431,7 +442,23 @@ function createEngineHarness(
   if (hasForm) {
     elements.txttanggal = { value: '', dispatchEvent() {} };
     elements.txtnokartu = { value: '', dispatchEvent() {} };
-    elements.btnCariPeserta = { click() {} };
+    elements.btnCariPeserta = {
+      disabled: false,
+      click() {
+        searchClicks += 1;
+        if (onSearchClick) {
+          onSearchClick({
+            searchClicks,
+            alerts,
+            modals,
+            turnstileInput,
+            radio,
+            elements,
+            state,
+          });
+        }
+      },
+    };
     elements.lblnokartu = { innerText: '' };
     elements.lblnmpst = { innerText: 'Budi Santoso' };
     elements.tkp50 = tkp50;
@@ -463,11 +490,13 @@ function createEngineHarness(
       getElementById: (id) => elements[id] ?? null,
       querySelector(sel) {
         if (sel.includes('kunjSakitF')) return hasForm ? radio : null;
-        if (sel.includes('cf-turnstile-response')) return { value: '' };
+        if (sel.includes('cf-turnstile-response')) return turnstileInput;
         return null;
       },
       querySelectorAll(sel) {
         if (sel.includes('.alert')) return [...alerts];
+        if (sel.includes('.modal.in')) return [...modals];
+        if (sel.includes('cf-turnstile-response')) return [turnstileInput];
         return [];
       },
     },
@@ -491,7 +520,7 @@ function createEngineHarness(
         } else if (msg.type === 'fetchNumber') {
           fetchCalls += 1;
           const num = '000123456789' + fetchCalls;
-          if (elements.lblnokartu) elements.lblnokartu.innerText = num;
+          if (elements.lblnokartu && !preserveCardOnFetch) elements.lblnokartu.innerText = num;
           sandbox.__pcareResolve(msg.id, JSON.stringify({ ok: true, numbers: num }));
         }
       },
@@ -506,8 +535,12 @@ function createEngineHarness(
     messages,
     statuses,
     elements,
+    alerts,
+    modals,
+    turnstileInput,
     radio,
     getFetchCalls: () => fetchCalls,
+    getSearchClicks: () => searchClicks,
     getSaveClicks: () => saveClicks,
   };
 }
@@ -697,6 +730,137 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   );
   assert.equal(h.statuses.at(-1), 'PAUSED');
   assert.equal(h.getSaveClicks(), 1);
+}
+
+// 4h. Post-search CAPTCHA alert is NOT misclassified as blocked; waits until CAPTCHA succeeds
+{
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      onSearchClick({ alerts }) {
+        alerts.push({
+          innerText: 'Verifikasi captcha gagal — Captcha tidak valid',
+          remove() { alerts.length = 0; },
+        });
+      },
+    },
+  );
+  h.sandbox.PCareCore.start();
+  await wait(350);
+  assert.equal(h.state.skipped.length, 0, 'CAPTCHA alert must not mark participant blocked');
+  assert.equal(h.getSearchClicks(), 1, 'Must not spam Search while CAPTCHA is pending');
+  assert.equal(h.statuses.at(-1), 'Solve the human check…');
+
+  // Human completes Turnstile and PCARE callback unlocks the participant form.
+  h.turnstileInput.value = 'valid-token-after-solve';
+  h.radio.disabled = false;
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline && h.getSaveClicks() < 1) {
+    await wait(50);
+  }
+  assert.equal(h.getSaveClicks(), 1, 'Engine must continue and save once CAPTCHA succeeds');
+  assert.equal(h.state.skipped.length, 0);
+  h.sandbox.PCareCore.pause();
+}
+
+// 4i. Post-search CAPTCHA modal waits until closed even when stale participant is enabled underneath
+{
+  let modalRemoved = false;
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'stale-prev-token',
+      preserveCardOnFetch: true,
+      onSearchClick({ modals }) {
+        modals.push({
+          id: 'modalCaptcha',
+          className: 'modal in',
+          innerText: 'Verifikasi Keamanan Captcha',
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          remove() { modalRemoved = true; modals.length = 0; },
+        });
+      },
+    },
+  );
+  // Simulate a stale participant still loaded in the form before searching the next card.
+  h.elements.lblnokartu.innerText = '9999999999999';
+  h.radio.disabled = false;
+
+  h.sandbox.PCareCore.start();
+  await wait(350);
+  assert.equal(modalRemoved, false, 'Engine must never delete an active CAPTCHA modal');
+  assert.equal(h.getSearchClicks(), 1, 'Must not double-click Search while CAPTCHA modal is open');
+  assert.equal(h.getSaveClicks(), 0);
+  assert.equal(h.statuses.at(-1), 'Solve the human check…');
+
+  // User solves the CAPTCHA modal -> modal closes and PCARE loads the searched card.
+  h.modals.length = 0;
+  h.elements.lblnokartu.innerText = h.elements.txtnokartu.value;
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline && h.getSaveClicks() < 1) {
+    await wait(50);
+  }
+  assert.equal(h.getSaveClicks(), 1, 'Engine must proceed once CAPTCHA modal succeeds & closes');
+  h.sandbox.PCareCore.pause();
+}
+
+// 4j. Stale Turnstile token rejected by server alert waits for a NEW token without double-clicking
+{
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-08-16'],
+      dateGoals: { '2026-08-16': 1 },
+      initialGoals: { '2026-08-16': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'expired-tok-1',
+      onSearchClick({ searchClicks, alerts, turnstileInput, radio }) {
+        if (searchClicks === 1) {
+          alerts.push({
+            innerText: 'Captcha tidak valid',
+            remove() { alerts.length = 0; },
+          });
+        } else if (turnstileInput.value === 'fresh-tok-2') {
+          alerts.length = 0;
+          radio.disabled = false;
+        }
+      },
+    },
+  );
+  h.sandbox.PCareCore.start();
+  await wait(350);
+  assert.equal(h.getSearchClicks(), 1, 'Initial search must not immediately double-click Search');
+  assert.equal(h.state.skipped.length, 0);
+  assert.equal(h.statuses.at(-1), 'Solve the human check…');
+
+  // Fresh token arrives -> engine gives PCARE callback grace, then re-clicks Search once and saves.
+  h.turnstileInput.value = 'fresh-tok-2';
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && h.getSaveClicks() < 1) {
+    await wait(50);
+  }
+  assert.equal(h.getSearchClicks(), 2, 'Engine should click Search once after fresh CAPTCHA token if page did not auto-submit');
+  assert.equal(h.getSaveClicks(), 1);
+  assert.equal(h.state.skipped.length, 0);
+  h.sandbox.PCareCore.pause();
 }
 
 console.log('All verification checks passed!');
