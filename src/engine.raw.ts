@@ -339,12 +339,14 @@ export const ENGINE_SOURCE = `(() => {
       const alertEls = [...document.querySelectorAll('.alert, .notify')].filter(isVisible);
       let sawNewCaptchaAlert = false;
       let sawRefreshAlert = false;
+      let sawCaptchaRefreshAlert = false;
       const nonCaptchaTexts = [];
       alertEls.forEach((el) => {
         const text = (el.innerText || '').trim();
         if (!text) return;
         if (REFRESH_TEXT_RE.test(text)) {
-          sawRefreshAlert = true;
+          if (CAPTCHA_TEXT_RE.test(text)) sawCaptchaRefreshAlert = true;
+          else sawRefreshAlert = true;
           return;
         }
         if (CAPTCHA_TEXT_RE.test(text)) {
@@ -357,6 +359,7 @@ export const ENGINE_SOURCE = `(() => {
         }
         nonCaptchaTexts.push(text);
       });
+      if (sawCaptchaRefreshAlert) return 'refresh-manual';
       if (sawRefreshAlert) return 'refresh';
 
       const joined = nonCaptchaTexts.join(' | ').toUpperCase();
@@ -744,8 +747,10 @@ export const ENGINE_SOURCE = `(() => {
     return { ok: false, reason: 'No alert p:' + poliVal + ' a:' + aFlag + xhrTag };
   }
 
-  async function waitForRefresh(reason) {
-    post({ type: 'reload', reason: reason || 'PCARE requested refresh' });
+  async function waitForRefresh(reason, allowAutoReload) {
+    if (allowAutoReload !== false) {
+      post({ type: 'reload', reason: reason || 'PCARE requested refresh' });
+    }
     status('Refresh page required');
     while (!abortReason) {
       await sleep(250);
@@ -853,8 +858,11 @@ export const ENGINE_SOURCE = `(() => {
             abortReason = null;
             continue;
           }
-          if (searchResult === 'refresh') {
-            const action = await waitForRefresh('PCARE requested refresh');
+          if (searchResult === 'refresh' || searchResult === 'refresh-manual') {
+            const action = await waitForRefresh(
+              'PCARE requested refresh',
+              searchResult === 'refresh',
+            );
             if (action === 'paused') {
               abortReason = null;
               status('PAUSED');

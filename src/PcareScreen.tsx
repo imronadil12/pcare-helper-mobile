@@ -776,7 +776,7 @@ export function PcareScreen() {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Tools menu"
-            accessibilityHint="Opens Skip, Site view, Automatic login, Address bar, and Reload"
+            accessibilityHint="Opens Auto-login, Saved logins, Site view, Address bar, and Reload"
             accessibilityState={{ expanded: showToolsMenu }}
             hitSlop={4}
             onPress={() => setShowToolsMenu(true)}
@@ -795,12 +795,15 @@ export function PcareScreen() {
         </View>
       </View>
 
-      {statusText === 'Refresh page required' ? (
+      {statusText === 'Refresh page required' ||
+      statusText.startsWith('Solve the human check') ? (
         <View style={styles.refreshBanner} accessibilityLiveRegion="polite">
           <View style={styles.updateBannerLeft}>
             <View style={styles.refreshDot} accessibilityElementsHidden />
             <Text style={styles.updateBannerText} numberOfLines={1}>
-              PCARE asked to refresh the page
+              {statusText === 'Refresh page required'
+                ? 'PCARE asked to refresh the page'
+                : 'Complete the check below, or reload if stuck'}
             </Text>
           </View>
           <SketchButton
