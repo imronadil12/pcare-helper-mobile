@@ -498,13 +498,20 @@ export const ENGINE_SOURCE = `(() => {
     return out;
   }
 
+  function isOutsideModal(el) {
+    return !(el && el.closest && el.closest('.modal, .bootbox, .swal2-container'));
+  }
+
   function findSimpanButton() {
-    // Prefer a visible copy when responsive templates duplicate the Simpan button ID.
-    const byId = queryAllSafe(document, '[id="btnSimpanPendaftaran"], [id="btnSimpan"]');
-    const visibleById = byId.find(isVisible);
-    if (visibleById) return visibleById;
-    const direct = document.getElementById('btnSimpanPendaftaran') || document.getElementById('btnSimpan');
-    if (direct && isVisible(direct)) return direct;
+    // Prefer a visible form button outside modals when responsive templates duplicate IDs.
+    const primary = queryAllSafe(document, '[id="btnSimpanPendaftaran"]')
+      .find((el) => isVisible(el) && isOutsideModal(el));
+    if (primary) return primary;
+    const secondary = queryAllSafe(document, '[id="btnSimpan"]')
+      .find((el) => isVisible(el) && isOutsideModal(el));
+    if (secondary) return secondary;
+    const direct = document.getElementById('btnSimpanPendaftaran');
+    if (direct && isVisible(direct) && isOutsideModal(direct)) return direct;
     const txtnokartu = document.getElementById('txtnokartu');
     const scope =
       document.getElementById('insertPendaftaran') ||
@@ -512,8 +519,7 @@ export const ENGINE_SOURCE = `(() => {
       document;
     const visibleByText = queryAllSafe(scope, 'button, input[type="submit"], input[type="button"], a.btn')
       .find((el) => {
-        if (!isVisible(el)) return false;
-        if (el.closest && el.closest('.modal, .bootbox, .swal2-container')) return false;
+        if (!isVisible(el) || !isOutsideModal(el)) return false;
         const label = String(el.innerText || el.textContent || el.value || '').trim();
         return /^simpan\\b/i.test(label);
       });
@@ -572,21 +578,26 @@ export const ENGINE_SOURCE = `(() => {
     return hit;
   }
 
+  const SAVE_OK_RE = /Berhasil|Sukses|Tersimpan/i;
   const SAVE_FAIL_RE = /GAGAL|ERROR|TIDAK|DUPLIKAT|SUDAH TERDAFTAR|SUDAH DILAYANI|HARUS|WAJIB|BELUM|INVALID|PERINGATAN/i;
 
+  function isSaveSuccessText(text) {
+    return SAVE_OK_RE.test(text) && !/TIDAK|GAGAL|ERROR/i.test(text);
+  }
+
   // ---- success waiter (handles NIK modal + Antrean confirm + alerts/modals concurrently) ----
-  async function waitSuccess() {
+  async function waitSuccess(btn) {
     const dl = Date.now() + 15000;
     let lastNikClick = 0;
     let lastAntreanClick = 0;
+    let lastOpenModalText = '';
 
     while (Date.now() < dl) {
       if (abortReason) return { ok: false, aborted: true, reason: abortReason };
 
       const texts = visibleAlerts();
       if (texts.length) {
-        const joined = texts.join(' | ');
-        if (/Berhasil/i.test(joined)) return { ok: true };
+        if (texts.some(isSaveSuccessText)) return { ok: true };
         const errText = texts.find((t) => !CAPTCHA_TEXT_RE.test(t) && SAVE_FAIL_RE.test(t));
         if (errText) return { ok: false, reason: 'Alert: ' + errText };
       }
@@ -616,10 +627,12 @@ export const ENGINE_SOURCE = `(() => {
 
       const openModals = queryAllSafe(document, '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert')
         .filter((m) => isVisible(m) && m.id !== 'updateNIK_modal' && !isCaptchaContainer(m));
+      lastOpenModalText = '';
       for (let i = 0; i < openModals.length; i++) {
         const mText = String(openModals[i].innerText || openModals[i].textContent || '').trim();
         if (!mText || /antrean online/i.test(mText)) continue;
-        if (/Berhasil/i.test(mText)) return { ok: true };
+        lastOpenModalText = mText;
+        if (isSaveSuccessText(mText)) return { ok: true };
         if (/GAGAL|ERROR|TIDAK DAPAT|TIDAK VALID|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT/i.test(mText)) {
           return { ok: false, reason: 'Modal: ' + mText };
         }
@@ -638,7 +651,12 @@ export const ENGINE_SOURCE = `(() => {
 
       await sleep(50);
     }
-    return { ok: false, reason: 'No success alert' };
+    if (lastOpenModalText) {
+      return { ok: false, reason: 'Modal: ' + lastOpenModalText };
+    }
+    const btnId = (btn && (btn.id || btn.tagName)) || 'btn';
+    const poliVal = ((document.getElementById('poli') || {}).value || '').trim();
+    return { ok: false, reason: 'No alert (' + btnId + ', p:' + (poliVal || '-') + ')' };
   }
 
   // ---- main loop ----
@@ -781,13 +799,21 @@ export const ENGINE_SOURCE = `(() => {
             }
             await sleep(100);
           }
+          // Let form change/AJAX handlers settle before pressing Simpan.
+          await sleep(200);
           status('Saving…');
           if (typeof btn.focus === 'function') {
             try { btn.focus(); } catch (e) {}
           }
+          if (typeof window.MouseEvent === 'function' && typeof btn.dispatchEvent === 'function') {
+            try {
+              btn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+              btn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+            } catch (e) {}
+          }
           btn.click();
 
-          const saveOutcome = await waitSuccess();
+          const saveOutcome = await waitSuccess(btn);
           if (saveOutcome.aborted) {
             if (abortReason === 'paused') {
               abortReason = null;

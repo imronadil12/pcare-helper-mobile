@@ -652,7 +652,11 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     },
   );
   h.sandbox.PCareCore.start();
-  await wait(500);
+  const d4Deadline = Date.now() + 2000;
+  while (Date.now() < d4Deadline && h.getSaveClicks() < 1) {
+    await wait(50);
+  }
+  await wait(80);
   assert.equal(h.getSaveClicks(), 1);
   assert.equal(
     h.state.dateGoals['2026-08-17'],
