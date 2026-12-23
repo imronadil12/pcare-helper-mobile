@@ -58,6 +58,7 @@ const RIWAYAT_AUTO_DAYS = 30;
 const RIWAYAT_STALE_MS = 5 * 60 * 1000;
 const PAGE_LOAD_SETTLE_MS = 5000;
 const REFRESH_AUTO_RELOAD_MS = 3000;
+const HUMAN_CHECK_AUTO_RELOAD_MS = 12_000;
 
 const APP_VERSION = appConfig.expo.version;
 const APP_BUILD = appConfig.expo.android.versionCode;
@@ -728,12 +729,19 @@ export function PcareScreen() {
     statusTextRef.current = statusText;
   }, [statusText]);
 
-  // Auto-press the Refresh banner Reload button if not tapped within 3s.
+  // Auto-reload if the Refresh banner stays unpressed (>3s) or human check stays stuck (>12s).
   useEffect(() => {
-    if (statusText !== 'Refresh page required') return undefined;
+    const delayMs =
+      statusText === 'Refresh page required'
+        ? REFRESH_AUTO_RELOAD_MS
+        : statusText === 'Solve the human check…' ||
+            statusText === 'Solve the human check to sign in…'
+          ? HUMAN_CHECK_AUTO_RELOAD_MS
+          : null;
+    if (delayMs === null) return undefined;
     const timer = setTimeout(() => {
       handleReload();
-    }, REFRESH_AUTO_RELOAD_MS);
+    }, delayMs);
     return () => clearTimeout(timer);
   }, [handleReload, statusText]);
 
