@@ -28,6 +28,7 @@ export const ENGINE_SOURCE = `(() => {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let running = false;
   let pendingNumber = null;
+  let cardAttempts = 0;
   let reusedLoaded = false;
   let lastLoadedDate = null;
   let consecutiveFails = 0;
@@ -2576,6 +2577,29 @@ export const ENGINE_SOURCE = `(() => {
     return { ok: false, reason: 'No alert p:' + poliVal + ' a:' + aFlag + xhrTag };
   }
 
+  function clearStaleAlerts() {
+    queryAllSafe(document, '.alert, .notify')
+      .filter((el) => {
+        if (!isVisible(el)) return false;
+        const t = (el.innerText || el.textContent || '').trim();
+        return !INFO_BANNER_RE.test(t) && !CAPTCHA_TEXT_RE.test(t);
+      })
+      .forEach((el) => {
+        try { el.remove(); } catch (e) {}
+      });
+  }
+
+  async function recordSkippedNumber(num) {
+    if (!num) return;
+    try {
+      const latest = await getState();
+      const latestSkipped = latest.skipped || [];
+      if (latestSkipped.indexOf(num) === -1) {
+        await set('skipped', JSON.stringify([...latestSkipped, num]));
+      }
+    } catch (e) {}
+  }
+
   async function waitForRefresh(reason, allowAutoReload) {
     if (allowAutoReload !== false) {
       post({ type: 'reload', reason: reason || 'PCARE requested refresh' });
@@ -2716,13 +2740,9 @@ export const ENGINE_SOURCE = `(() => {
             continue;
           }
           if (searchResult === 'blocked') {
-            // Re-read fresh state so concurrent UI edits (e.g. Clear skipped) aren't clobbered.
-            const latest = await getState();
-            const latestSkipped = latest.skipped || [];
-            if (latestSkipped.indexOf(num) === -1) {
-              await set('skipped', JSON.stringify([...latestSkipped, num]));
-            }
+            await recordSkippedNumber(num);
             pendingNumber = null;
+            cardAttempts = 0;
             reusedLoaded = false;
             lastLoadedDate = null;
             consecutiveFails = 0;
@@ -2791,12 +2811,9 @@ export const ENGINE_SOURCE = `(() => {
             continue;
           }
           if (preSaveCaptcha === 'blocked') {
-            const latest = await getState();
-            const latestSkipped = latest.skipped || [];
-            if (latestSkipped.indexOf(num) === -1) {
-              await set('skipped', JSON.stringify([...latestSkipped, num]));
-            }
+            await recordSkippedNumber(num);
             pendingNumber = null;
+            cardAttempts = 0;
             reusedLoaded = false;
             lastLoadedDate = null;
             consecutiveFails = 0;
@@ -2857,6 +2874,7 @@ export const ENGINE_SOURCE = `(() => {
             await saveMap('dateGoals', latestGoals);
           }
           pendingNumber = null;
+          cardAttempts = 0;
           reusedLoaded = false;
           lastLoadedDate = null;
           consecutiveFails = 0;
@@ -2874,15 +2892,39 @@ export const ENGINE_SOURCE = `(() => {
           const shortReason = reason.length > 48 ? reason.slice(0, 47) + '…' : reason;
           console.error('Bot Error:', e);
           log('Engine error: ' + reason);
+          if (pendingNumber) {
+            cardAttempts += 1;
+          }
           if (consecutiveFails >= 3 && !getCaptchaState(null).pending) {
+            if (pendingNumber && cardAttempts >= 2) {
+              await recordSkippedNumber(pendingNumber);
+              pendingNumber = null;
+              cardAttempts = 0;
+              reusedLoaded = false;
+              lastLoadedDate = null;
+            }
             consecutiveFails = 0;
             status('Auto-reloading…');
             post({ type: 'reload', reason: 'Repeated failures: ' + shortReason });
             await sleep(4000);
             continue;
           }
+          if (pendingNumber && cardAttempts >= 2) {
+            const failedNum = pendingNumber;
+            await recordSkippedNumber(failedNum);
+            pendingNumber = null;
+            cardAttempts = 0;
+            reusedLoaded = false;
+            lastLoadedDate = null;
+            status('Skipped failed ' + failedNum);
+            clean();
+            clearStaleAlerts();
+            await waitDelay(delay, 'Skipped');
+            continue;
+          }
           status('Failed: ' + shortReason);
           clean();
+          clearStaleAlerts();
           await waitDelay(delay, 'Failed: ' + shortReason);
         }
       }
@@ -2896,6 +2938,7 @@ export const ENGINE_SOURCE = `(() => {
       if (riwayatScanMode === 'dom') riwayatScanCancelled = true;
       abortReason = null;
       lastStatus = null;
+      cardAttempts = 0;
       consecutiveFails = 0;
       set('paused', 'false')
         .then(() => { if (abortReason !== 'paused') run(initialDelayMs); })
@@ -2904,6 +2947,7 @@ export const ENGINE_SOURCE = `(() => {
     pause: () => {
       abortReason = 'paused';
       lastStatus = null;
+      cardAttempts = 0;
       consecutiveFails = 0;
       set('paused', 'true').catch((e) => console.error('Pause failed:', e));
       status('PAUSED');
@@ -2925,6 +2969,7 @@ export const ENGINE_SOURCE = `(() => {
     skip: async (alreadyRotated) => {
       try {
         lastStatus = null;
+        cardAttempts = 0;
         reusedLoaded = false;
         lastLoadedDate = null;
         consecutiveFails = 0;

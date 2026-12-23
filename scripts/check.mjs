@@ -2341,4 +2341,58 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.pause();
 }
 
+// 4ac. Non-blocked save failure retries the same card once (2 total attempts), then skips
+//      it cleanly and moves on to the next card without triggering a page reload.
+{
+  const attemptsByCard = {};
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-12-08'],
+      dateGoals: { '2026-12-08': 1 },
+      initialGoals: { '2026-12-08': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'tok-valid',
+      fastTimeout: true,
+      onSearchClick({ radio }) {
+        radio.disabled = false;
+      },
+      onSaveClick({ alerts, elements }) {
+        const card = elements.txtnokartu.value;
+        attemptsByCard[card] = (attemptsByCard[card] || 0) + 1;
+        if (card === '0001234567891') {
+          alerts.push({
+            innerText: 'Gagal menyimpan data peserta',
+            remove() { alerts.length = 0; },
+          });
+        } else {
+          alerts.push({
+            innerText: 'Berhasil disimpan',
+            remove() { alerts.length = 0; },
+          });
+        }
+      },
+    },
+  );
+
+  h.sandbox.PCareCore.start();
+  const dl = Date.now() + 6000;
+  while (Date.now() < dl && h.state.tanggal.length > 0) {
+    await wait(50);
+  }
+  assert.equal(attemptsByCard['0001234567891'], 2, 'First card must be attempted exactly 2 times before skipping');
+  assert.equal(attemptsByCard['0001234567892'], 1, 'Second card must succeed on first attempt');
+  assert.deepEqual(h.state.skipped, ['0001234567891'], 'Failed card must be added to skipped after 2 attempts');
+  assert.equal(
+    h.messages.some((m) => m.type === 'reload'),
+    false,
+    'Skipping a single bad card after 2 attempts must not trigger a page reload',
+  );
+  assert.ok(h.statuses.includes('Skipped failed 0001234567891'));
+  h.sandbox.PCareCore.pause();
+}
+
 console.log('All verification checks passed!');
