@@ -123,7 +123,6 @@ export function PcareScreen() {
   const [statusText, setStatusText] = useState('PAUSED');
   const [expanded, setExpanded] = useState(false);
   const [queueEditing, setQueueEditing] = useState(false);
-  const [checkingRiwayat, setCheckingRiwayat] = useState(false);
   const [riwayatScan, setRiwayatScan] = useState<{ done: number; total: number } | null>(null);
   const [addressFocused, setAddressFocused] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -132,17 +131,12 @@ export function PcareScreen() {
   const [showAddressBar, setShowAddressBar] = useState(false);
   const [showToolsMenu, setShowToolsMenu] = useState(false);
   const [showLoginSettings, setShowLoginSettings] = useState(false);
-  const riwayatReqIdRef = useRef(0);
   const riwayatScanIdRef = useRef(0);
   const autoScannedRiwayatRef = useRef(false);
-  const riwayatPendingRef = useRef(
-    new Map<number, (result: { ok: boolean; error?: string }) => void>(),
-  );
   const expandedRef = useRef(false);
   const uiBusy =
     (!isTabletLandscape && expanded) ||
     queueEditing ||
-    checkingRiwayat ||
     showToolsMenu ||
     showLoginSettings ||
     addressFocused;
@@ -285,14 +279,6 @@ export function PcareScreen() {
         case 'riwayatCount':
           store.recordRiwayat(message.date, message.total, message.konseling);
           break;
-        case 'riwayatResult': {
-          const cb = riwayatPendingRef.current.get(message.id);
-          if (cb) {
-            riwayatPendingRef.current.delete(message.id);
-            cb({ ok: message.ok, error: message.error });
-          }
-          break;
-        }
         case 'riwayatScanProgress':
           if (message.id === riwayatScanIdRef.current) {
             setRiwayatScan({ done: message.done, total: message.total });
@@ -567,40 +553,6 @@ export function PcareScreen() {
   const handleToggleQueue = useCallback(() => {
     setExpanded((value) => !value);
   }, []);
-
-  const handleCheckRiwayat = useCallback(
-    (isoDate?: string): Promise<{ ok: boolean; error?: string }> => {
-      if (!engineReadyRef.current || !isPcareAppUrl(currentUrlRef.current)) {
-        return Promise.resolve({
-          ok: false,
-          error: 'Open Pendaftaran Pasien page first.',
-        });
-      }
-      setCheckingRiwayat(true);
-      return new Promise((resolveCheck) => {
-        const reqId = ++riwayatReqIdRef.current;
-        const finish = (result: { ok: boolean; error?: string }) => {
-          setCheckingRiwayat(false);
-          resolveCheck(result);
-        };
-        const timer = setTimeout(() => {
-          riwayatPendingRef.current.delete(reqId);
-          finish({
-            ok: false,
-            error: 'Riwayat did not respond. Scroll to Riwayat Pendaftaran Peserta and tap Refresh.',
-          });
-        }, 25_000);
-        riwayatPendingRef.current.set(reqId, (result) => {
-          clearTimeout(timer);
-          finish(result);
-        });
-        inject(
-          `window.PCareCore && window.PCareCore.checkRiwayat && window.PCareCore.checkRiwayat(${reqId}, ${JSON.stringify(isoDate ?? null)}); true;`,
-        );
-      });
-    },
-    [inject],
-  );
 
   const startRiwayatScan = useCallback(
     (forceAll: boolean): { ok: boolean; error?: string } => {
@@ -1274,7 +1226,6 @@ export function PcareScreen() {
               expanded
               onSkip={handleSkip}
               onEditingChange={setQueueEditing}
-              onCheckRiwayat={handleCheckRiwayat}
               riwayatScan={riwayatScan}
               onScanLast30Days={handleScanLast30Days}
               onCancelRiwayatScan={handleCancelRiwayatScan}
@@ -1288,7 +1239,6 @@ export function PcareScreen() {
             onToggle={handleToggleQueue}
             onSkip={handleSkip}
             onEditingChange={setQueueEditing}
-            onCheckRiwayat={handleCheckRiwayat}
             riwayatScan={riwayatScan}
             onScanLast30Days={handleScanLast30Days}
             onCancelRiwayatScan={handleCancelRiwayatScan}

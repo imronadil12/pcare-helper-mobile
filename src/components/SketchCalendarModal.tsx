@@ -38,6 +38,8 @@ type Props = {
   queuedDates: string[];
   dateHistory: Record<string, DateRecord>;
   riwayatScan?: { done: number; total: number } | null;
+  onScanLast30Days?: () => { ok: boolean; error?: string };
+  onCancelRiwayatScan?: () => void;
   /** Returns an error string to keep the modal open, or null on success. */
   onConfirm: (start: string, end: string | null, qty: number) => string | null;
   onClose: () => void;
@@ -70,6 +72,8 @@ export function SketchCalendarModal({
   queuedDates,
   dateHistory,
   riwayatScan = null,
+  onScanLast30Days,
+  onCancelRiwayatScan,
   onConfirm,
   onClose,
 }: Props) {
@@ -204,6 +208,15 @@ export function SketchCalendarModal({
     setStart(null);
     setEnd(null);
     setSubmitError(null);
+  };
+
+  const handleSync30Days = () => {
+    if (!onScanLast30Days) return;
+    setSubmitError(null);
+    const res = onScanLast30Days();
+    if (!res.ok) {
+      setSubmitError(res.error ?? 'Could not scan last 30 days.');
+    }
   };
 
   const selectedKonselingSummary = useMemo(() => {
@@ -458,22 +471,51 @@ export function SketchCalendarModal({
               ))}
             </View>
 
-            {/* Legend */}
+            {/* Legend + 30d sync */}
             <View style={styles.legendRow}>
-              <View style={styles.legendItem}>
-                <Text style={styles.legendCountSample}>515</Text>
-                <Text style={styles.legendText}>Konseling</Text>
-              </View>
-              {queuedDates.length > 0 ? (
+              <View style={styles.legendLeft}>
                 <View style={styles.legendItem}>
-                  <View style={styles.legendDot} accessibilityElementsHidden />
-                  <Text style={styles.legendText}>In queue</Text>
+                  <Text style={styles.legendCountSample}>515</Text>
+                  <Text style={styles.legendText}>Konseling</Text>
                 </View>
-              ) : null}
+                {queuedDates.length > 0 ? (
+                  <View style={styles.legendItem}>
+                    <View style={styles.legendDot} accessibilityElementsHidden />
+                    <Text style={styles.legendText}>In queue</Text>
+                  </View>
+                ) : null}
+              </View>
               {riwayatScan ? (
-                <Text style={styles.legendSync}>
-                  {`Sync ${riwayatScan.done}/${riwayatScan.total}…`}
-                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Stop 30-day Konseling sync"
+                  disabled={!onCancelRiwayatScan}
+                  onPress={onCancelRiwayatScan}
+                  hitSlop={6}
+                  style={({ pressed }) => [
+                    styles.syncPill,
+                    pressed && onCancelRiwayatScan && styles.pressedSoft,
+                  ]}
+                >
+                  <Text style={styles.syncPillText}>
+                    {onCancelRiwayatScan
+                      ? `Sync ${riwayatScan.done}/${riwayatScan.total} · Stop`
+                      : `Sync ${riwayatScan.done}/${riwayatScan.total}…`}
+                  </Text>
+                </Pressable>
+              ) : onScanLast30Days ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Refresh last 30 days Konseling counts from PCARE"
+                  onPress={handleSync30Days}
+                  hitSlop={6}
+                  style={({ pressed }) => [
+                    styles.syncPill,
+                    pressed && styles.pressedSoft,
+                  ]}
+                >
+                  <Text style={styles.syncPillText}>↻ 30d</Text>
+                </Pressable>
               ) : null}
             </View>
 
@@ -825,6 +867,12 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     paddingHorizontal: spacing.xs,
   },
+  legendLeft: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
   legendItem: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -850,10 +898,21 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: colors.muted,
   },
-  legendSync: {
-    fontFamily: fonts.mono,
-    fontSize: 11,
-    color: colors.tealDeep,
+  syncPill: {
+    minHeight: 30,
+    paddingHorizontal: 10,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  syncPillText: {
+    fontFamily: fonts.sans,
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: colors.ink,
   },
   goalCard: {
     padding: spacing.md,
