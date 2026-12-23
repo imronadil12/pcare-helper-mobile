@@ -20,7 +20,6 @@ import {
   store,
 } from '../store';
 import {
-  card,
   colors,
   fonts,
   heroCard,
@@ -233,11 +232,19 @@ export const QueuePanel = memo(function QueuePanel({
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
-        <AddDateForm
-          lastQty={lastQty}
-          notice={addNotice}
-          onOpenCalendar={handleOpenCalendar}
-        />
+        <View style={styles.addActionWrap}>
+          <SketchButton
+            label="+ Add visit dates"
+            accessibilityLabel="Add visit dates"
+            accessibilityHint="Opens the calendar to pick visit dates and entries goal"
+            onPress={handleOpenCalendar}
+          />
+          {addNotice ? (
+            <Text style={styles.notice} accessibilityLiveRegion="polite">
+              {addNotice}
+            </Text>
+          ) : null}
+        </View>
         <QueueLedger state={state} onSkip={onSkip} />
         <PaceCard
           state={state}
@@ -416,46 +423,6 @@ function CollapsedDock({
         </View>
       )}
     </Pressable>
-  );
-}
-
-function AddDateForm({
-  lastQty,
-  notice,
-  onOpenCalendar,
-}: {
-  lastQty: number;
-  notice: string | null;
-  onOpenCalendar: () => void;
-}) {
-  return (
-    <View style={styles.composerCard}>
-      <View style={styles.composerHeader}>
-        <Text style={styles.cardTitle}>Add visit dates</Text>
-        <View style={styles.rangeBadge}>
-          <Text style={styles.rangeBadgeText}>{`${lastQty} / day`}</Text>
-        </View>
-      </View>
-
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Pick visit dates and entries goal"
-        onPress={onOpenCalendar}
-        style={({ pressed }) => [
-          styles.dateLauncher,
-          pressed && styles.pressedSoft,
-        ]}
-      >
-        <Text style={styles.dateLauncherText}>Pick dates & goal…</Text>
-        <Text style={styles.dateLauncherCue}>Calendar ›</Text>
-      </Pressable>
-
-      {notice ? (
-        <Text style={styles.notice} accessibilityLiveRegion="polite">
-          {notice}
-        </Text>
-      ) : null}
-    </View>
   );
 }
 
@@ -959,63 +926,15 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: colors.tealDeep,
   },
-  composerCard: {
-    ...card,
-    padding: spacing.lg,
-    gap: spacing.md,
-  },
-  composerHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-  },
-  cardTitle: {
-    fontFamily: fonts.display,
-    fontSize: 22,
-    color: colors.ink,
-  },
-  rangeBadge: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
-    borderRadius: radii.pill,
-    backgroundColor: colors.tealSoft,
-    borderWidth: 1,
-    borderColor: colors.primary,
-  },
-  rangeBadgeText: {
-    fontFamily: fonts.mono,
-    fontSize: 12,
-    color: colors.tealDeep,
-  },
-  dateLauncher: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: spacing.sm,
-    minHeight: 48,
-    paddingHorizontal: spacing.md,
-    borderRadius: radii.md,
-    borderWidth: 1.5,
-    borderColor: colors.ink,
-    backgroundColor: colors.paper,
-  },
-  dateLauncherText: {
-    fontFamily: fonts.sans,
-    fontSize: 14,
-    fontWeight: '600',
-    color: colors.ink,
-  },
-  dateLauncherCue: {
-    fontFamily: fonts.mono,
-    fontSize: 12,
-    color: colors.tealDeep,
+  addActionWrap: {
+    gap: spacing.xs,
   },
   notice: {
     fontFamily: fonts.sans,
     fontSize: 13,
     fontWeight: '600',
     color: colors.tealDeep,
+    paddingHorizontal: spacing.xs,
   },
   emptyCard: {
     ...quietCard,
