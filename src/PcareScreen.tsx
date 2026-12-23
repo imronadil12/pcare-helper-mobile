@@ -57,6 +57,7 @@ import { normalizeUrl } from './utils/url';
 const RIWAYAT_AUTO_DAYS = 30;
 const RIWAYAT_STALE_MS = 5 * 60 * 1000;
 const PAGE_LOAD_SETTLE_MS = 5000;
+const REFRESH_AUTO_RELOAD_MS = 3000;
 
 const APP_VERSION = appConfig.expo.version;
 const APP_BUILD = appConfig.expo.android.versionCode;
@@ -302,6 +303,14 @@ export function PcareScreen() {
           }
           break;
         case 'status':
+          // Ignore trailing status updates from an outgoing page already reloading.
+          if (
+            !engineReadyRef.current &&
+            (statusTextRef.current === 'Reloading…' ||
+              statusTextRef.current === 'Auto-reloading…')
+          ) {
+            break;
+          }
           statusTextRef.current = message.text;
           lastProgressAtRef.current = Date.now();
           if (message.text.startsWith('Saved')) {
@@ -718,6 +727,15 @@ export function PcareScreen() {
   useEffect(() => {
     statusTextRef.current = statusText;
   }, [statusText]);
+
+  // Auto-press the Refresh banner Reload button if not tapped within 3s.
+  useEffect(() => {
+    if (statusText !== 'Refresh page required') return undefined;
+    const timer = setTimeout(() => {
+      handleReload();
+    }, REFRESH_AUTO_RELOAD_MS);
+    return () => clearTimeout(timer);
+  }, [handleReload, statusText]);
 
   // Stuck-page watchdog: reloads if a running PCARE page hangs loading (>35s)
   // or makes zero status progress (>65s), strictly skipping CAPTCHA/login/idle states.
@@ -1419,27 +1437,6 @@ export function PcareScreen() {
                   {addressBarVisible ? 'On' : 'Off'}
                 </Text>
               </View>
-            </Pressable>
-
-            <View style={styles.menuDivider} />
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Reload PCARE page"
-              onPress={() => {
-                setShowToolsMenu(false);
-                handleReload();
-              }}
-              style={({ pressed }) => [
-                styles.menuRow,
-                pressed && styles.menuRowPressed,
-              ]}
-            >
-              <View style={styles.menuRowCopy}>
-                <Text style={styles.menuRowTitle}>Reload page</Text>
-                <Text style={styles.menuRowMeta}>Refresh PCARE in place</Text>
-              </View>
-              <Text style={styles.menuRowCue}>↻</Text>
             </Pressable>
           </View>
         </Pressable>
