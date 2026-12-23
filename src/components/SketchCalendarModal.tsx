@@ -20,7 +20,6 @@ import {
   expandDateRange,
   formatDisplayDate,
   formatMonthYear,
-  formatShortDate,
   MAX_DATE_RANGE_DAYS,
   selectCalendarDate,
   toDateKey,
@@ -82,14 +81,18 @@ export function SketchCalendarModal({
   const [start, setStart] = useState<string | null>(initialStart);
   const [end, setEnd] = useState<string | null>(initialEnd);
   const [cursor, setCursor] = useState(() => monthFromKey(initialStart));
-  const [customMode, setCustomMode] = useState(() => !isPresetQty(initialQty));
-  const [qtyText, setQtyText] = useState(() => String(initialQty));
+  const [selectedPreset, setSelectedPreset] = useState<number | null>(() =>
+    isPresetQty(initialQty) ? initialQty : null,
+  );
+  const [customText, setCustomText] = useState(() =>
+    isPresetQty(initialQty) ? '' : String(initialQty),
+  );
+  const [customFocused, setCustomFocused] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const lastOrientationWidthRef = useRef(windowWidth);
   const closedWindowHeightRef = useRef(windowHeight);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
-  const customInputRef = useRef<ComponentRef<typeof TextInput>>(null);
 
   if (lastOrientationWidthRef.current !== windowWidth) {
     lastOrientationWidthRef.current = windowWidth;
@@ -106,8 +109,9 @@ export function SketchCalendarModal({
     setStart(initialStart);
     setEnd(initialEnd);
     setCursor(monthFromKey(initialStart));
-    setCustomMode(!isPresetQty(initialQty));
-    setQtyText(String(initialQty));
+    setSelectedPreset(isPresetQty(initialQty) ? initialQty : null);
+    setCustomText(isPresetQty(initialQty) ? '' : String(initialQty));
+    setCustomFocused(false);
     setSubmitError(null);
   }, [visible, initialStart, initialEnd, initialQty]);
 
@@ -155,7 +159,7 @@ export function SketchCalendarModal({
     start && effectiveEnd ? expandDateRange(start, effectiveEnd) : null;
   const rangeTooLong = Boolean(start && end && !expanded);
   const dayCount = expanded?.length ?? 0;
-  const parsedQty = Number(qtyText);
+  const parsedQty = selectedPreset ?? (customText ? Number(customText) : NaN);
   const validQty = Number.isInteger(parsedQty) && parsedQty >= 1;
 
   const shiftMonth = (delta: number) => {
@@ -179,18 +183,9 @@ export function SketchCalendarModal({
 
   const handlePickPreset = (preset: number) => {
     Keyboard.dismiss();
-    setCustomMode(false);
-    setQtyText(String(preset));
+    setSelectedPreset(preset);
+    setCustomText('');
     setSubmitError(null);
-  };
-
-  const handlePickCustom = () => {
-    setCustomMode(true);
-    setSubmitError(null);
-    setTimeout(() => {
-      scrollRef.current?.scrollToEnd({ animated: true });
-      customInputRef.current?.focus();
-    }, 80);
   };
 
   const handleApply = () => {
@@ -219,34 +214,11 @@ export function SketchCalendarModal({
     }
   };
 
-  const selectedKonselingSummary = useMemo(() => {
-    if (!expanded || expanded.length === 0) return '';
-    if (expanded.length === 1) {
-      const count = konselingCountFor(dateHistory[expanded[0]]);
-      return count !== undefined ? ` · ${count} Konseling` : '';
-    }
-    let known = 0;
-    let sum = 0;
-    expanded.forEach((iso) => {
-      const c = konselingCountFor(dateHistory[iso]);
-      if (c !== undefined) {
-        known += 1;
-        sum += c;
-      }
-    });
-    return known > 0 ? ` · ${sum} Konseling` : '';
-  }, [dateHistory, expanded]);
-
-  const hasError = Boolean(submitError) || rangeTooLong;
-  const summaryText = submitError
-    ? submitError
-    : !start
-      ? 'Tap a date — tap a second date to pick a range.'
-      : end
-        ? rangeTooLong
-          ? `Range exceeds ${MAX_DATE_RANGE_DAYS} days. Pick a shorter span.`
-          : `${formatShortDate(start)} – ${formatDisplayDate(end)} (${dayCount} days${selectedKonselingSummary})`
-        : `${formatDisplayDate(start)}${selectedKonselingSummary}`;
+  const errorText =
+    submitError ??
+    (rangeTooLong
+      ? `Range exceeds ${MAX_DATE_RANGE_DAYS} days. Pick a shorter span.`
+      : null);
 
   const applyLabel = !start
     ? 'Add to queue'
@@ -315,23 +287,17 @@ export function SketchCalendarModal({
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.dialogBody}
           >
-            {/* Selection summary */}
-            <View
-              style={[
-                styles.summaryStrip,
-                hasError && styles.summaryStripError,
-              ]}
-            >
-              <Text
-                style={[
-                  styles.summaryText,
-                  hasError && styles.summaryTextError,
-                ]}
-                accessibilityLiveRegion="polite"
-              >
-                {summaryText}
-              </Text>
-            </View>
+            {errorText ? (
+              <View style={styles.errorStrip}>
+                <Text
+                  style={styles.errorText}
+                  accessibilityRole="alert"
+                  accessibilityLiveRegion="polite"
+                >
+                  {errorText}
+                </Text>
+              </View>
+            ) : null}
 
             {/* Month navigation */}
             <View style={styles.monthNav}>
@@ -530,7 +496,7 @@ export function SketchCalendarModal({
 
               <View style={styles.presetGrid}>
                 {GOAL_PRESETS.map((preset) => {
-                  const active = !customMode && parsedQty === preset;
+                  const active = selectedPreset === preset;
                   return (
                     <Pressable
                       key={preset}
@@ -555,66 +521,38 @@ export function SketchCalendarModal({
                     </Pressable>
                   );
                 })}
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Enter custom entries goal"
-                  accessibilityState={{ selected: customMode }}
-                  onPress={handlePickCustom}
-                  style={({ pressed }) => [
-                    styles.presetChip,
-                    styles.presetChipCustom,
-                    customMode && styles.presetChipActive,
-                    pressed && styles.pressedSoft,
+                <TextInput
+                  accessibilityLabel="Custom entries goal"
+                  style={[
+                    styles.customInput,
+                    (customFocused || customText.length > 0) &&
+                      styles.customInputActive,
                   ]}
-                >
-                  <Text
-                    style={[
-                      styles.presetChipText,
-                      customMode && styles.presetChipTextActive,
-                    ]}
-                  >
-                    Custom
-                  </Text>
-                </Pressable>
-              </View>
-
-              {customMode ? (
-                <View style={styles.customRow}>
-                  <TextInput
-                    ref={customInputRef}
-                    accessibilityLabel="Custom entries goal"
-                    style={styles.customInput}
-                    value={qtyText}
-                    onChangeText={(text) => {
-                      setQtyText(text.replace(/[^0-9]/g, ''));
-                      setSubmitError(null);
-                    }}
-                    onFocus={() =>
-                      setTimeout(
-                        () => scrollRef.current?.scrollToEnd({ animated: true }),
-                        120,
-                      )
+                  value={customText}
+                  onChangeText={(text) => {
+                    const cleaned = text.replace(/[^0-9]/g, '');
+                    setCustomText(cleaned);
+                    if (cleaned.length > 0 || selectedPreset === null) {
+                      setSelectedPreset(null);
                     }
-                    onSubmitEditing={() => Keyboard.dismiss()}
-                    keyboardType="number-pad"
-                    returnKeyType="done"
-                    maxLength={5}
-                    placeholder="Enter goal (e.g. 250)"
-                    placeholderTextColor={colors.muted}
-                  />
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Done typing custom goal"
-                    onPress={() => Keyboard.dismiss()}
-                    style={({ pressed }) => [
-                      styles.customDoneBtn,
-                      pressed && styles.pressedSoft,
-                    ]}
-                  >
-                    <Text style={styles.customDoneText}>Done</Text>
-                  </Pressable>
-                </View>
-              ) : null}
+                    setSubmitError(null);
+                  }}
+                  onFocus={() => {
+                    setCustomFocused(true);
+                    setTimeout(
+                      () => scrollRef.current?.scrollToEnd({ animated: true }),
+                      120,
+                    );
+                  }}
+                  onBlur={() => setCustomFocused(false)}
+                  onSubmitEditing={() => Keyboard.dismiss()}
+                  keyboardType="number-pad"
+                  returnKeyType="done"
+                  maxLength={5}
+                  placeholder="Custom"
+                  placeholderTextColor={colors.muted}
+                />
+              </View>
             </View>
           </ScrollView>
 
@@ -691,26 +629,19 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     gap: spacing.sm,
   },
-  summaryStrip: {
+  errorStrip: {
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     borderRadius: radii.md,
-    backgroundColor: colors.tealSoft,
-    borderWidth: 1.5,
-    borderColor: colors.primary,
-  },
-  summaryStripError: {
     backgroundColor: colors.dangerSoft,
+    borderWidth: 1.5,
     borderColor: colors.danger,
   },
-  summaryText: {
+  errorText: {
     fontFamily: fonts.sans,
     fontSize: 13,
     fontWeight: '600',
     lineHeight: 18,
-    color: colors.ink,
-  },
-  summaryTextError: {
     color: colors.dangerDeep,
   },
   monthNav: {
@@ -955,9 +886,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  presetChipCustom: {
-    paddingHorizontal: 13,
-  },
   presetChipActive: {
     backgroundColor: colors.ink,
     borderColor: colors.ink,
@@ -970,39 +898,23 @@ const styles = StyleSheet.create({
   presetChipTextActive: {
     color: colors.surfacePure,
   },
-  customRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    marginTop: 2,
-  },
   customInput: {
-    flex: 1,
-    minHeight: 44,
-    paddingHorizontal: spacing.md,
-    borderRadius: radii.md,
+    flexGrow: 1,
+    minWidth: 96,
+    minHeight: 38,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radii.pill,
     borderWidth: 1.5,
-    borderColor: colors.ink,
+    borderColor: colors.divider,
     backgroundColor: colors.surfacePure,
     fontFamily: fonts.mono,
-    fontSize: 15,
-    color: colors.ink,
-  },
-  customDoneBtn: {
-    minHeight: 44,
-    paddingHorizontal: spacing.md,
-    borderRadius: radii.md,
-    borderWidth: 1.5,
-    borderColor: colors.ink,
-    backgroundColor: colors.tealDeep,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  customDoneText: {
-    fontFamily: fonts.sans,
     fontSize: 13,
-    fontWeight: '700',
-    color: colors.surfacePure,
+    color: colors.ink,
+    textAlignVertical: 'center',
+  },
+  customInputActive: {
+    borderColor: colors.ink,
   },
   footer: {
     flexDirection: 'row',
