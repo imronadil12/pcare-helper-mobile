@@ -517,6 +517,7 @@ function createEngineHarness(
         return null;
       },
       querySelectorAll(sel) {
+        if (sel.includes('.alert') && sel.includes('.modal')) return [...alerts, ...modals];
         if (sel.includes('.alert')) return [...alerts];
         if (sel.includes('#insertPendaftaran')) return [...validationErrors];
         if (sel.includes('.modal.in')) return [...modals];
@@ -2280,6 +2281,64 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   }
   const done2 = h.messages.find((m) => m.type === 'riwayatScanDone' && m.id === 502);
   assert.ok(done2 && done2.ok === true && done2.scanned === 1, `Expected off-page cached bg scan to succeed, got ${JSON.stringify(done2)}`);
+}
+
+// 4ab. Auto-dismiss "Belum Entri Pelayanan Pasien" modal & honor initial page-load settle delay
+{
+  let okClicked = false;
+  const belumModal = {
+    className: 'bootbox modal fade in',
+    hidden: false,
+    innerText:
+      'Belum Entri Pelayanan Pasien\nTerdapat data pendaftaran yang belum dilakukan entri data pelayanan pada tanggal 16/12/2026 sampai dengan 22/12/2026 sejumlah 28 kasus.\nHarap segera menyelesaikan pengentrian data pelayanan pasien.',
+    querySelector: () => null,
+    querySelectorAll(sel) {
+      if (sel.includes('button')) {
+        return [{ innerText: 'OK', click() { okClicked = true; belumModal.hidden = true; } }];
+      }
+      return [];
+    },
+    remove() { belumModal.hidden = true; },
+  };
+
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-12-08'],
+      dateGoals: { '2026-12-08': 1 },
+      initialGoals: { '2026-12-08': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'tok-valid',
+      onSearchClick({ radio }) {
+        radio.disabled = false;
+      },
+    },
+  );
+  // Pop up the modal 150ms after page load (simulating PCARE's async load notice).
+  setTimeout(() => { h.modals.push(belumModal); }, 150);
+
+  const startedAt = Date.now();
+  h.sandbox.PCareCore.start(1100);
+  await wait(300);
+  assert.equal(h.getSearchClicks(), 0, 'Must wait for page-load settle delay before first Search');
+  assert.ok(
+    h.statuses.some((s) => s.startsWith('Waiting for page…')),
+    `Expected page settle countdown status, got ${JSON.stringify(h.statuses)}`,
+  );
+
+  const dl = Date.now() + 5000;
+  while (Date.now() < dl && h.getSaveClicks() < 1) {
+    await wait(50);
+  }
+  const elapsed = Date.now() - startedAt;
+  assert.equal(okClicked, true, 'Must click OK on Belum Entri Pelayanan Pasien modal');
+  assert.equal(belumModal.hidden, true, 'Modal must be dismissed before loop proceeds');
+  assert.ok(elapsed >= 1000, `Expected settle delay >= 1000ms before save, got ${elapsed}ms`);
+  assert.equal(h.getSaveClicks(), 1);
+  h.sandbox.PCareCore.pause();
 }
 
 console.log('All verification checks passed!');

@@ -1909,8 +1909,8 @@ export const ENGINE_SOURCE = `(() => {
   const REFRESH_TEXT_RE = /REFRESH|MUAT ULANG|RELOAD|SESI HABIS|SESSION EXPIRED|HALAMAN.*KADALUARSA|KADALUARSA.*HALAMAN/i;
   const BLOCKED_ALERT_RE = /TIDAK|ERROR|GAGAL|NOT FOUND|DUPLIKAT|SUDAH TERDAFTAR|SUDAH DILAYANI/;
   const BLOCKED_MODAL_RE = /TIDAK TERDAFTAR|TIDAK AKTIF|NON[\\s-]*AKTIF|TIDAK DITEMUKAN|TIDAK DIKENAL|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT|PHK|DIBERHENTIKAN|MENINGGAL|TUNGGAKAN/i;
-  const NOTICE_POPUP_RE = /PAKTA INTEGRITAS|APLIKASI HFIS|MASA BERLAKU SIP|PEMBAYARAN KAPITASI|SEGERA PERBARUI DATA SIP/i;
-  const INFO_BANNER_RE = /SKRINING RIWAYAT KESEHATAN|TINDAK LANJUT SKRINING|PAKTA INTEGRITAS|APLIKASI HFIS|MASA BERLAKU SIP|PEMBAYARAN KAPITASI|SEGERA PERBARUI DATA SIP/i;
+  const NOTICE_POPUP_RE = /PAKTA INTEGRITAS|APLIKASI HFIS|MASA BERLAKU SIP|PEMBAYARAN KAPITASI|SEGERA PERBARUI DATA SIP|BELUM ENTRI PELAYANAN|BELUM DILAKUKAN ENTRI DATA PELAYANAN|PENGENTRIAN DATA PELAYANAN PASIEN/i;
+  const INFO_BANNER_RE = /SKRINING RIWAYAT KESEHATAN|TINDAK LANJUT SKRINING|PAKTA INTEGRITAS|APLIKASI HFIS|MASA BERLAKU SIP|PEMBAYARAN KAPITASI|SEGERA PERBARUI DATA SIP|BELUM ENTRI PELAYANAN|BELUM DILAKUKAN ENTRI DATA PELAYANAN|PENGENTRIAN DATA PELAYANAN PASIEN/i;
   const CAPTCHA_MODAL_SEL = '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, .ui-dialog, [role="dialog"]';
   const TURNSTILE_WIDGET_SEL = '.cf-turnstile, iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]';
   const RECAPTCHA_WIDGET_SEL = '.g-recaptcha, iframe[src*="recaptcha"]';
@@ -2381,9 +2381,9 @@ export const ENGINE_SOURCE = `(() => {
   function dismissNoticePopups() {
     const candidates = queryAllSafe(
       document,
-      '.alert, .notify, .toast, .ui-pnotify, .gritter-item, .iziToast, .modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, .ui-dialog, [role="alert"], [role="dialog"]',
+      '.alert, .notify, .toast, .ui-pnotify, .gritter-item, .iziToast, .modal, .modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, .ui-dialog, [role="alert"], [role="dialog"]',
     );
-    // Also inspect any container holding a visible .close / data-dismiss button (for custom yellow banners).
+    // Also inspect any container holding a visible .close / data-dismiss button (for custom banners).
     const closeBtns = queryAllSafe(
       document,
       'button.close, a.close, .close, [data-dismiss="alert"], [data-dismiss="modal"], .btn-close',
@@ -2391,7 +2391,10 @@ export const ENGINE_SOURCE = `(() => {
     for (let i = 0; i < closeBtns.length; i++) {
       const box =
         (closeBtns[i].closest &&
-          closeBtns[i].closest('.alert, .modal, .bootbox, .notify, .panel, .box, .card, div')) ||
+          (closeBtns[i].closest(
+            '.modal, .bootbox, .swal2-container, .sweet-alert, .ui-dialog, .alert, .notify, .panel, .box, .card',
+          ) ||
+            closeBtns[i].parentElement)) ||
         closeBtns[i].parentElement;
       if (box && candidates.indexOf(box) === -1) candidates.push(box);
     }
@@ -2405,11 +2408,15 @@ export const ENGINE_SOURCE = `(() => {
       const text = String(el.innerText || el.textContent || '').trim();
       if (!text || !NOTICE_POPUP_RE.test(text)) continue;
 
+      const okBtn = queryAllSafe(el, 'button, a.btn, input[type="button"]').find((b) =>
+        /^(ok|oke|tutup|close)$/i.test(String(b.innerText || b.textContent || b.value || '').trim()),
+      );
       const closeEl =
-        el.querySelector &&
-        el.querySelector(
-          'button.close, a.close, .close, [data-dismiss="alert"], [data-dismiss="modal"], .btn-close',
-        );
+        okBtn ||
+        (el.querySelector &&
+          el.querySelector(
+            'button.close, a.close, .close, [data-dismiss="alert"], [data-dismiss="modal"], .btn-close',
+          ));
       if (closeEl && typeof closeEl.click === 'function') {
         try { closeEl.click(); } catch (e) {}
       }
@@ -2420,7 +2427,7 @@ export const ENGINE_SOURCE = `(() => {
     }
 
     if (dismissed) {
-      const anyModalOpen = queryAllSafe(document, '.modal.in, .modal.show, .bootbox').some(isVisible);
+      const anyModalOpen = queryAllSafe(document, '.modal, .modal.in, .modal.show, .bootbox').some(isVisible);
       if (!anyModalOpen) {
         queryAllSafe(document, '.modal-backdrop').forEach((b) => {
           try { b.remove(); } catch (e) {}
@@ -2535,6 +2542,10 @@ export const ENGINE_SOURCE = `(() => {
       for (let i = 0; i < openModals.length; i++) {
         const mText = String(openModals[i].innerText || openModals[i].textContent || '').trim();
         if (!mText || /antrean online/i.test(mText)) continue;
+        if (NOTICE_POPUP_RE.test(mText)) {
+          dismissNoticePopups();
+          continue;
+        }
         lastOpenModalText = mText;
         if (isSaveSuccessText(mText)) return { ok: true };
         if (REFRESH_TEXT_RE.test(mText)) return { ok: false, refresh: true };
@@ -2577,12 +2588,23 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   // ---- main loop ----
-  async function run() {
+  async function run(initialDelayMs) {
     if (running) return;
     running = true;
     try {
       installAjaxProbe();
       clean();
+
+      const settleMs = typeof initialDelayMs === 'number' && initialDelayMs > 0 ? initialDelayMs : 0;
+      if (settleMs > 0) {
+        await waitDelay(settleMs, 'Waiting for page…');
+        if (abortReason === 'paused') {
+          abortReason = null;
+          status('PAUSED');
+          return;
+        }
+        clean();
+      }
 
       while (running) {
         let delay = 200;
@@ -2870,13 +2892,13 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   window.PCareCore = {
-    start: () => {
+    start: (initialDelayMs) => {
       if (riwayatScanMode === 'dom') riwayatScanCancelled = true;
       abortReason = null;
       lastStatus = null;
       consecutiveFails = 0;
       set('paused', 'false')
-        .then(() => { if (abortReason !== 'paused') run(); })
+        .then(() => { if (abortReason !== 'paused') run(initialDelayMs); })
         .catch((e) => console.error('Start failed:', e));
     },
     pause: () => {
@@ -2940,7 +2962,7 @@ export const ENGINE_SOURCE = `(() => {
   }
   signalReady();
   dismissNoticePopups();
-  [350, 1000, 2200, 4000].forEach((ms) => setTimeout(dismissNoticePopups, ms));
+  [350, 1000, 2200, 4000, 6000].forEach((ms) => setTimeout(dismissNoticePopups, ms));
   scheduleRiwayatSync(1200);
   if (document.readyState === 'loading') {
     const announceWhenReady = () => {

@@ -56,6 +56,7 @@ import { normalizeUrl } from './utils/url';
 
 const RIWAYAT_AUTO_DAYS = 30;
 const RIWAYAT_STALE_MS = 5 * 60 * 1000;
+const PAGE_LOAD_SETTLE_MS = 5000;
 
 const APP_VERSION = appConfig.expo.version;
 const APP_BUILD = appConfig.expo.android.versionCode;
@@ -134,6 +135,7 @@ export function PcareScreen() {
   const [showLoginSettings, setShowLoginSettings] = useState(false);
   const riwayatScanIdRef = useRef(0);
   const autoScannedRiwayatRef = useRef(false);
+  const pageLoadedAtRef = useRef(0);
   const expandedRef = useRef(false);
   const uiBusy =
     (!isTabletLandscape && expanded) ||
@@ -323,13 +325,14 @@ export function PcareScreen() {
           clearInjectTimers();
           lastProgressAtRef.current = Date.now();
           if (wasReady) break;
+          pageLoadedAtRef.current = Date.now();
           if (uiBusyRef.current) {
             inject('window.PCareCore && window.PCareCore.setHold && window.PCareCore.setHold(true); true;');
           }
           if (!store.get().paused) {
-            statusTextRef.current = 'Starting…';
-            setStatusText('Starting…');
-            inject('window.PCareCore && window.PCareCore.start(); true;');
+            statusTextRef.current = 'Waiting for page…';
+            setStatusText('Waiting for page…');
+            inject(`window.PCareCore && window.PCareCore.start(${PAGE_LOAD_SETTLE_MS}); true;`);
           } else {
             statusTextRef.current = 'PAUSED';
             setStatusText('PAUSED');
@@ -516,8 +519,12 @@ export function PcareScreen() {
       return;
     }
     if (engineReady) {
-      setStatusText('Starting…');
-      inject('window.PCareCore && window.PCareCore.start(); true;');
+      const settleLeft =
+        pageLoadedAtRef.current > 0
+          ? Math.max(0, PAGE_LOAD_SETTLE_MS - (Date.now() - pageLoadedAtRef.current))
+          : 0;
+      setStatusText(settleLeft > 0 ? 'Waiting for page…' : 'Starting…');
+      inject(`window.PCareCore && window.PCareCore.start(${settleLeft}); true;`);
     } else {
       setStatusText('Waiting for PCARE page…');
       // The engine may already be present but its ready message raced the
