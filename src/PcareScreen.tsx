@@ -617,7 +617,11 @@ export function PcareScreen() {
         ? allDays
         : allDays.filter((iso) => {
             const rec = history[iso];
-            return !rec?.riwayatAt || now - rec.riwayatAt > RIWAYAT_STALE_MS;
+            return (
+              !rec?.riwayatAt ||
+              rec.riwayatKonseling === undefined ||
+              now - rec.riwayatAt > RIWAYAT_STALE_MS
+            );
           });
       if (targets.length === 0) {
         autoScannedRiwayatRef.current = true;

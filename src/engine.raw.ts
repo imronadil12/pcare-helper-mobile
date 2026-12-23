@@ -859,9 +859,14 @@ export const ENGINE_SOURCE = `(() => {
     let targetPage = totalPages - 1;
 
     // Phase 1: Jump backward from the very last page using per-Poli sequential No.
+    let reachedStart = false;
     for (let step = 0; step < 12; step++) {
       if (shouldAbort && shouldAbort()) return null;
-      if (targetPage < 0 || targetPage >= totalPages || visited[targetPage]) break;
+      if (targetPage < 0) {
+        reachedStart = true;
+        break;
+      }
+      if (targetPage >= totalPages || visited[targetPage]) break;
       visited[targetPage] = true;
 
       const meta = await goToRiwayatPage(sec, targetPage, shouldAbort);
@@ -901,6 +906,10 @@ export const ENGINE_SOURCE = `(() => {
       } else {
         targetPage -= 1;
       }
+      if (targetPage < 0) {
+        reachedStart = true;
+        break;
+      }
     }
 
     // Phase 2: Binary search forward in (bestKonselingPage .. highestNoKonselingPage - 1].
@@ -934,7 +943,7 @@ export const ENGINE_SOURCE = `(() => {
       return bestKonselingNo;
     }
 
-    return null;
+    return reachedStart ? 0 : null;
   }
 
   async function fetchSingleRiwayat(sec, isoDate, shouldAbort, resolveKonseling) {

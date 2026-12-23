@@ -30,9 +30,7 @@ import {
 } from '../theme';
 import { PcareState } from '../types';
 import {
-  expandDateRange,
   formatDisplayDate,
-  formatShortDate,
 } from '../utils/date';
 import { ProgressBar } from './ProgressBar';
 import { SketchButton } from './SketchButton';
@@ -67,15 +65,15 @@ export const QueuePanel = memo(function QueuePanel({
   const insets = useSafeAreaInsets();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const [keyboardHeight, setKeyboardHeight] = useState(0);
-  const [focusedField, setFocusedField] = useState<'qty' | 'delay' | null>(null);
-  const [startDate, setStartDate] = useState<string | null>(null);
-  const [endDate, setEndDate] = useState<string | null>(null);
+  const [focusedField, setFocusedField] = useState<'delay' | null>(null);
+  const [lastQty, setLastQty] = useState(1000);
+  const [addNotice, setAddNotice] = useState<string | null>(null);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const lastOrientationWidthRef = useRef(windowWidth);
   const closedWindowHeightRef = useRef(windowHeight);
   const wasExpandedRef = useRef(expanded);
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
-  const focusedFieldRef = useRef<'qty' | 'delay' | null>(null);
+  const focusedFieldRef = useRef<'delay' | null>(null);
 
   if (lastOrientationWidthRef.current !== windowWidth) {
     lastOrientationWidthRef.current = windowWidth;
@@ -88,12 +86,8 @@ export const QueuePanel = memo(function QueuePanel({
     );
   }
 
-  const scrollFocusedIntoView = useCallback((field: 'qty' | 'delay') => {
-    if (field === 'qty') {
-      scrollRef.current?.scrollTo({ y: 0, animated: true });
-    } else {
-      scrollRef.current?.scrollToEnd({ animated: true });
-    }
+  const scrollFocusedIntoView = useCallback(() => {
+    scrollRef.current?.scrollToEnd({ animated: true });
   }, []);
 
   useEffect(() => {
@@ -131,21 +125,20 @@ export const QueuePanel = memo(function QueuePanel({
 
   useEffect(() => {
     if (keyboardHeight <= 0 || !expanded || !focusedFieldRef.current) return undefined;
-    const target = focusedFieldRef.current;
-    const timer = setTimeout(() => scrollFocusedIntoView(target), 150);
+    const timer = setTimeout(() => scrollFocusedIntoView(), 150);
     return () => clearTimeout(timer);
   }, [expanded, keyboardHeight, scrollFocusedIntoView]);
 
   const handleFieldFocus = useCallback(
-    (field: 'qty' | 'delay') => {
+    (field: 'delay') => {
       focusedFieldRef.current = field;
       setFocusedField(field);
-      setTimeout(() => scrollFocusedIntoView(field), 120);
+      setTimeout(() => scrollFocusedIntoView(), 120);
     },
     [scrollFocusedIntoView],
   );
 
-  const handleFieldBlur = useCallback((field: 'qty' | 'delay') => {
+  const handleFieldBlur = useCallback((field: 'delay') => {
     if (focusedFieldRef.current === field) {
       focusedFieldRef.current = null;
     }
@@ -156,8 +149,31 @@ export const QueuePanel = memo(function QueuePanel({
     Keyboard.dismiss();
     focusedFieldRef.current = null;
     setFocusedField(null);
+    setAddNotice(null);
     setCalendarOpen(true);
   }, []);
+
+  const handleCalendarConfirm = useCallback(
+    (nextStart: string, nextEnd: string | null, qty: number): string | null => {
+      setLastQty(qty);
+      const isRange = Boolean(nextEnd && nextEnd !== nextStart);
+      if (!isRange) {
+        const err = store.addDate(nextStart, qty);
+        if (err) return err;
+        setAddNotice(`Added ${formatDisplayDate(nextStart)} (${qty} goal).`);
+        return null;
+      }
+      const res = store.addDateRange(nextStart, nextEnd!, qty);
+      if (res.error) return res.error;
+      setAddNotice(
+        res.skipped > 0
+          ? `Added ${res.added} ${res.added === 1 ? 'date' : 'dates'} (${res.skipped} already queued) · ${qty} each.`
+          : `Added ${res.added} ${res.added === 1 ? 'date' : 'dates'} · ${qty} each.`,
+      );
+      return null;
+    },
+    [],
+  );
 
   // Guard against double-padding on Android devices where adjustResize shrinks the window.
   const windowShrunk = Math.max(0, closedWindowHeightRef.current - windowHeight);
@@ -220,16 +236,13 @@ export const QueuePanel = memo(function QueuePanel({
         keyboardShouldPersistTaps="handled"
       >
         <AddDateForm
-          startDate={startDate}
-          endDate={endDate}
+          lastQty={lastQty}
+          notice={addNotice}
           onOpenCalendar={handleOpenCalendar}
-          onQtyFocus={() => handleFieldFocus('qty')}
-          onQtyBlur={() => handleFieldBlur('qty')}
         />
         <QueueLedger state={state} onSkip={onSkip} />
         <InputTrackerCard
           state={state}
-          selectedDate={startDate}
           onCheckRiwayat={onCheckRiwayat}
           riwayatScan={riwayatScan}
           onScanLast30Days={onScanLast30Days}
@@ -245,13 +258,13 @@ export const QueuePanel = memo(function QueuePanel({
 
       <SketchCalendarModal
         visible={calendarOpen}
-        initialStart={startDate}
-        initialEnd={endDate}
+        initialStart={null}
+        initialEnd={null}
+        initialQty={lastQty}
         queuedDates={state.tanggal}
-        onConfirm={(nextStart, nextEnd) => {
-          setStartDate(nextStart);
-          setEndDate(nextEnd);
-        }}
+        dateHistory={state.dateHistory}
+        riwayatScan={riwayatScan}
+        onConfirm={handleCalendarConfirm}
         onClose={() => setCalendarOpen(false)}
       />
 
@@ -413,141 +426,38 @@ function CollapsedDock({
   );
 }
 
-const DEFAULT_QTY = '1000';
-
 function AddDateForm({
-  startDate,
-  endDate,
+  lastQty,
+  notice,
   onOpenCalendar,
-  onQtyFocus,
-  onQtyBlur,
 }: {
-  startDate: string | null;
-  endDate: string | null;
+  lastQty: number;
+  notice: string | null;
   onOpenCalendar: () => void;
-  onQtyFocus?: () => void;
-  onQtyBlur?: () => void;
 }) {
-  const [qty, setQty] = useState(DEFAULT_QTY);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  useEffect(() => {
-    setError(null);
-    setNotice(null);
-  }, [startDate, endDate]);
-
-  const rangeDates =
-    startDate && endDate ? expandDateRange(startDate, endDate) : null;
-  const isRange = Boolean(startDate && endDate && endDate !== startDate);
-
-  const handleAdd = () => {
-    Keyboard.dismiss();
-    setNotice(null);
-    if (!startDate) {
-      setError('Pick a visit date or range first.');
-      return;
-    }
-    const qtyNumber = Number(qty);
-    if (!isRange) {
-      const result = store.addDate(startDate, qtyNumber);
-      if (result) {
-        setError(result);
-        return;
-      }
-      setQty(DEFAULT_QTY);
-      setError(null);
-      return;
-    }
-
-    const result = store.addDateRange(startDate, endDate!, qtyNumber);
-    if (result.error) {
-      setError(result.error);
-      return;
-    }
-    setQty(DEFAULT_QTY);
-    setError(null);
-    setNotice(
-      result.skipped > 0
-        ? `Added ${result.added} ${result.added === 1 ? 'date' : 'dates'} (${result.skipped} already queued).`
-        : `Added ${result.added} ${result.added === 1 ? 'date' : 'dates'} to the queue.`,
-    );
-  };
-
-  const pickerLabel = !startDate
-    ? 'Pick date or range…'
-    : isRange
-      ? `${formatShortDate(startDate)} – ${formatShortDate(endDate!)}`
-      : formatDisplayDate(startDate);
-
-  const addButtonLabel =
-    isRange && rangeDates ? `Add ${rangeDates.length}` : 'Add';
-
   return (
     <View style={styles.composerCard}>
       <View style={styles.composerHeader}>
         <Text style={styles.cardTitle}>Add visit dates</Text>
-        {isRange && rangeDates ? (
-          <View style={styles.rangeBadge}>
-            <Text style={styles.rangeBadgeText}>
-              {rangeDates.length} days
-            </Text>
-          </View>
-        ) : null}
+        <View style={styles.rangeBadge}>
+          <Text style={styles.rangeBadgeText}>{`${lastQty} / day`}</Text>
+        </View>
       </View>
 
-      <View style={styles.addRow}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="Choose visit date or range"
-          onPress={onOpenCalendar}
-          style={({ pressed }) => [
-            styles.dateButton,
-            startDate && styles.dateButtonPicked,
-            pressed && styles.pressedSoft,
-          ]}
-        >
-          <Text
-            style={[
-              styles.dateButtonText,
-              !startDate && styles.datePlaceholder,
-            ]}
-            numberOfLines={1}
-          >
-            {pickerLabel}
-          </Text>
-        </Pressable>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="Pick visit dates and entries goal"
+        onPress={onOpenCalendar}
+        style={({ pressed }) => [
+          styles.dateLauncher,
+          pressed && styles.pressedSoft,
+        ]}
+      >
+        <Text style={styles.dateLauncherText}>Pick dates & goal…</Text>
+        <Text style={styles.dateLauncherCue}>Calendar ›</Text>
+      </Pressable>
 
-        <TextInput
-          accessibilityLabel={isRange ? 'Quantity goal per date' : 'Quantity goal'}
-          style={styles.qtyInput}
-          value={qty}
-          onFocus={onQtyFocus}
-          onBlur={onQtyBlur}
-          onChangeText={(text) => {
-            setQty(text.replace(/[^0-9]/g, ''));
-            setError(null);
-          }}
-          onSubmitEditing={handleAdd}
-          keyboardType="number-pad"
-          returnKeyType="done"
-          maxLength={5}
-          placeholder={DEFAULT_QTY}
-          placeholderTextColor={colors.muted}
-        />
-
-        <SketchButton label={addButtonLabel} onPress={handleAdd} small quiet />
-      </View>
-
-      {error ? (
-        <Text
-          style={styles.error}
-          accessibilityRole="alert"
-          accessibilityLiveRegion="polite"
-        >
-          {error}
-        </Text>
-      ) : notice ? (
+      {notice ? (
         <Text style={styles.notice} accessibilityLiveRegion="polite">
           {notice}
         </Text>
@@ -666,13 +576,8 @@ function QueueLedger({
               : 'All entries complete'}
             {(() => {
               const rec = state.dateHistory[activeDate];
-              if (!rec || rec.riwayatTotal === undefined) return '';
-              if (rec.riwayatKonseling !== undefined) {
-                return rec.riwayatKonseling !== rec.riwayatTotal
-                  ? ` · Konseling: ${rec.riwayatKonseling} (${rec.riwayatTotal} Sehat)`
-                  : ` · Konseling: ${rec.riwayatKonseling}`;
-              }
-              return ` · Riwayat Sehat: ${rec.riwayatTotal}`;
+              if (!rec || rec.riwayatKonseling === undefined) return '';
+              return ` · Konseling: ${rec.riwayatKonseling}`;
             })()}
           </Text>
         </View>
@@ -749,14 +654,12 @@ function confirmClearHistory() {
 
 function InputTrackerCard({
   state,
-  selectedDate,
   onCheckRiwayat,
   riwayatScan,
   onScanLast30Days,
   onCancelRiwayatScan,
 }: {
   state: PcareState;
-  selectedDate: string | null;
   onCheckRiwayat?: (isoDate?: string) => Promise<{ ok: boolean; error?: string }>;
   riwayatScan?: { done: number; total: number } | null;
   onScanLast30Days?: () => { ok: boolean; error?: string };
@@ -774,7 +677,7 @@ function InputTrackerCard({
   const isNonEmpty = (date: string) => {
     if (queuedSet.has(date)) return true;
     const rec = state.dateHistory[date];
-    return Boolean(rec && ((rec.riwayatKonseling ?? rec.riwayatTotal ?? 0) > 0 || rec.appSaved > 0));
+    return Boolean(rec && ((rec.riwayatKonseling ?? 0) > 0 || rec.appSaved > 0));
   };
 
   const activeDates = allDates.filter(isNonEmpty);
@@ -782,7 +685,7 @@ function InputTrackerCard({
   const visibleDates = showZeroDays ? allDates : activeDates;
   const grandTotal = activeDates.reduce((sum, date) => {
     const rec = state.dateHistory[date];
-    return sum + (rec?.riwayatKonseling ?? rec?.riwayatTotal ?? rec?.appSaved ?? 0);
+    return sum + (rec?.riwayatKonseling ?? rec?.appSaved ?? 0);
   }, 0);
 
   const hasCompletedHistory = Object.keys(state.dateHistory).some(
@@ -816,7 +719,7 @@ function InputTrackerCard({
     <View style={styles.trackerCard}>
       <View style={styles.trackerHeader}>
         <View style={styles.trackerTitleGroup}>
-          <Text style={styles.sectionLabel}>Input by date</Text>
+          <Text style={styles.sectionLabel}>Konseling by date</Text>
           {grandTotal > 0 ? (
             <View style={styles.trackerTotalPill}>
               <Text style={styles.trackerTotalPillText}>{grandTotal}</Text>
@@ -856,7 +759,7 @@ function InputTrackerCard({
           ) : onScanLast30Days ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="Fetch last 30 days from PCARE Riwayat"
+              accessibilityLabel="Fetch last 30 days Konseling counts from PCARE Riwayat"
               disabled={busy}
               onPress={runScan30}
               hitSlop={4}
@@ -867,23 +770,6 @@ function InputTrackerCard({
               ]}
             >
               <Text style={styles.trackerSyncBtnText}>↻ 30d</Text>
-            </Pressable>
-          ) : onCheckRiwayat ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Confirm Kunjungan Sehat count from PCARE Riwayat"
-              disabled={busy}
-              onPress={() => void runCheck(selectedDate ?? state.tanggal[0] ?? undefined)}
-              hitSlop={4}
-              style={({ pressed }) => [
-                styles.trackerSyncBtn,
-                busy && styles.skipPillDisabled,
-                pressed && !busy && styles.pressedSoft,
-              ]}
-            >
-              <Text style={styles.trackerSyncBtnText}>
-                {checkingKey ? 'Checking…' : '↻ Riwayat'}
-              </Text>
             </Pressable>
           ) : null}
         </View>
@@ -902,37 +788,29 @@ function InputTrackerCard({
       {visibleDates.length === 0 ? (
         <Text style={styles.trackerEmpty}>
           {scanning
-            ? `Checking last ${riwayatScan!.total} days from PCARE Riwayat (${riwayatScan!.done}/${riwayatScan!.total})…`
+            ? `Checking last ${riwayatScan!.total} days of Konseling from PCARE (${riwayatScan!.done}/${riwayatScan!.total})…`
             : zeroDatesCount > 0
-              ? `Checked ${zeroDatesCount} ${zeroDatesCount === 1 ? 'day' : 'days'} — no Kunjungan Sehat entries found yet.`
-              : 'Automatically fetches the last 30 days once Pendaftaran Pasien opens (or tap ↻ 30d).'}
+              ? `Checked ${zeroDatesCount} ${zeroDatesCount === 1 ? 'day' : 'days'} — no Konseling entries found yet.`
+              : 'Automatically fetches the last 30 days of Konseling once Pendaftaran Pasien opens (or tap ↻ 30d).'}
         </Text>
       ) : (
         visibleDates.map((date) => {
           const rec = state.dateHistory[date];
           const appSaved = rec?.appSaved ?? 0;
-          const riwayatTotal = rec?.riwayatTotal;
           const riwayatKonseling = rec?.riwayatKonseling;
-          const isConfirmed = riwayatTotal !== undefined;
-          const primaryCount = riwayatKonseling ?? riwayatTotal ?? appSaved;
+          const isConfirmed = riwayatKonseling !== undefined;
+          const primaryCount = riwayatKonseling ?? appSaved;
           const isActive = state.tanggal[0] === date;
           const isCheckingThis = checkingKey === date;
 
           let detail = '';
           if (isConfirmed) {
-            if (riwayatKonseling !== undefined) {
-              detail =
-                riwayatKonseling !== riwayatTotal
-                  ? `Konseling: ${riwayatKonseling} · Total Sehat: ${riwayatTotal}`
-                  : `Konseling: ${riwayatKonseling}`;
-            } else {
-              detail = `Total Sehat: ${riwayatTotal}`;
-            }
+            detail = `Konseling: ${riwayatKonseling}`;
             if (appSaved > 0) detail += ` · App: ${appSaved}`;
           } else if (appSaved > 0) {
             detail = `Saved by app · tap ↻ to confirm`;
           } else {
-            detail = `Queued · tap ↻ to check Riwayat`;
+            detail = `Queued · tap ↻ to check Konseling`;
           }
 
           return (
@@ -1375,57 +1253,28 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: colors.tealDeep,
   },
-  addRow: {
+  dateLauncher: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: spacing.sm,
-  },
-  dateButton: {
-    flex: 1,
-    minWidth: 132,
     minHeight: 48,
-    justifyContent: 'center',
     paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
     borderRadius: radii.md,
     borderWidth: 1.5,
     borderColor: colors.ink,
     backgroundColor: colors.paper,
   },
-  dateButtonPicked: {
-    backgroundColor: colors.tealSoft,
-    borderColor: colors.tealDeep,
-  },
-  dateButtonText: {
-    fontFamily: fonts.mono,
-    fontSize: 13,
-    color: colors.ink,
-  },
-  datePlaceholder: {
+  dateLauncherText: {
     fontFamily: fonts.sans,
     fontSize: 14,
-    color: colors.muted,
-  },
-  qtyInput: {
-    width: 76,
-    flexShrink: 0,
-    minHeight: 48,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radii.md,
-    borderWidth: 1.5,
-    borderColor: colors.ink,
-    backgroundColor: colors.surfacePure,
-    fontFamily: fonts.mono,
-    fontSize: 16,
-    color: colors.ink,
-    textAlign: 'center',
-  },
-  error: {
-    fontFamily: fonts.sans,
-    fontSize: 13,
     fontWeight: '600',
-    color: colors.dangerDeep,
+    color: colors.ink,
+  },
+  dateLauncherCue: {
+    fontFamily: fonts.mono,
+    fontSize: 12,
+    color: colors.tealDeep,
   },
   notice: {
     fontFamily: fonts.sans,

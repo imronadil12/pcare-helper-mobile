@@ -1,15 +1,20 @@
-import { useEffect, useMemo, useState } from 'react';
+import { type ComponentRef, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Keyboard,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { colors, fonts, heroCard, radii, spacing } from '../theme';
+import type { DateRecord } from '../types';
 import {
   buildMonthGrid,
   expandDateRange,
@@ -23,12 +28,18 @@ import {
 } from '../utils/date';
 import { SketchButton } from './SketchButton';
 
+export const GOAL_PRESETS = [10, 50, 100, 300, 600, 1000] as const;
+
 type Props = {
   visible: boolean;
   initialStart: string | null;
   initialEnd: string | null;
+  initialQty: number;
   queuedDates: string[];
-  onConfirm: (start: string | null, end: string | null) => void;
+  dateHistory: Record<string, DateRecord>;
+  riwayatScan?: { done: number; total: number } | null;
+  /** Returns an error string to keep the modal open, or null on success. */
+  onConfirm: (start: string, end: string | null, qty: number) => string | null;
   onClose: () => void;
 };
 
@@ -41,25 +52,85 @@ function monthFromKey(iso: string | null): { year: number; month: number } {
   return { year: now.getFullYear(), month: now.getMonth() };
 }
 
+function isPresetQty(n: number): boolean {
+  return (GOAL_PRESETS as readonly number[]).includes(n);
+}
+
+function konselingCountFor(rec?: DateRecord): number | undefined {
+  if (!rec) return undefined;
+  if (rec.riwayatKonseling !== undefined) return rec.riwayatKonseling;
+  return rec.appSaved > 0 ? rec.appSaved : undefined;
+}
+
 export function SketchCalendarModal({
   visible,
   initialStart,
   initialEnd,
+  initialQty,
   queuedDates,
+  dateHistory,
+  riwayatScan = null,
   onConfirm,
   onClose,
 }: Props) {
   const insets = useSafeAreaInsets();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const [start, setStart] = useState<string | null>(initialStart);
   const [end, setEnd] = useState<string | null>(initialEnd);
   const [cursor, setCursor] = useState(() => monthFromKey(initialStart));
+  const [customMode, setCustomMode] = useState(() => !isPresetQty(initialQty));
+  const [qtyText, setQtyText] = useState(() => String(initialQty));
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const lastOrientationWidthRef = useRef(windowWidth);
+  const closedWindowHeightRef = useRef(windowHeight);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const customInputRef = useRef<ComponentRef<typeof TextInput>>(null);
+
+  if (lastOrientationWidthRef.current !== windowWidth) {
+    lastOrientationWidthRef.current = windowWidth;
+    closedWindowHeightRef.current = windowHeight;
+  } else if (keyboardHeight === 0) {
+    closedWindowHeightRef.current = Math.max(
+      closedWindowHeightRef.current,
+      windowHeight,
+    );
+  }
 
   useEffect(() => {
     if (!visible) return;
     setStart(initialStart);
     setEnd(initialEnd);
     setCursor(monthFromKey(initialStart));
-  }, [visible, initialStart, initialEnd]);
+    setCustomMode(!isPresetQty(initialQty));
+    setQtyText(String(initialQty));
+    setSubmitError(null);
+  }, [visible, initialStart, initialEnd, initialQty]);
+
+  useEffect(() => {
+    if (!visible || Platform.OS === 'web') {
+      setKeyboardHeight(0);
+      return undefined;
+    }
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const show = Keyboard.addListener(showEvent, (event) => {
+      setKeyboardHeight(event.endCoordinates?.height ?? 0);
+      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 100);
+    });
+    const hide = Keyboard.addListener(hideEvent, () => setKeyboardHeight(0));
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, [visible]);
+
+  const windowShrunk = Math.max(0, closedWindowHeightRef.current - windowHeight);
+  const rawLift =
+    keyboardHeight > 0
+      ? Math.max(0, keyboardHeight - windowShrunk - insets.bottom)
+      : 0;
+  const keyboardLift = Math.min(rawLift, Math.max(0, Math.round(windowHeight * 0.52)));
 
   const todayKey = toDateKey(new Date());
   const queuedSet = useMemo(() => new Set(queuedDates), [queuedDates]);
@@ -80,6 +151,8 @@ export function SketchCalendarModal({
     start && effectiveEnd ? expandDateRange(start, effectiveEnd) : null;
   const rangeTooLong = Boolean(start && end && !expanded);
   const dayCount = expanded?.length ?? 0;
+  const parsedQty = Number(qtyText);
+  const validQty = Number.isInteger(parsedQty) && parsedQty >= 1;
 
   const shiftMonth = (delta: number) => {
     setCursor(({ year, month }) => {
@@ -94,35 +167,81 @@ export function SketchCalendarModal({
   };
 
   const handleTapDay = (iso: string) => {
+    setSubmitError(null);
     const next = selectCalendarDate(start, end, iso);
     setStart(next.start);
     setEnd(next.end);
   };
 
+  const handlePickPreset = (preset: number) => {
+    Keyboard.dismiss();
+    setCustomMode(false);
+    setQtyText(String(preset));
+    setSubmitError(null);
+  };
+
+  const handlePickCustom = () => {
+    setCustomMode(true);
+    setSubmitError(null);
+    setTimeout(() => {
+      scrollRef.current?.scrollToEnd({ animated: true });
+      customInputRef.current?.focus();
+    }, 80);
+  };
+
   const handleApply = () => {
-    if (!start || rangeTooLong) return;
-    onConfirm(start, end);
+    if (!start || rangeTooLong || !validQty) return;
+    Keyboard.dismiss();
+    const err = onConfirm(start, end, parsedQty);
+    if (err) {
+      setSubmitError(err);
+      return;
+    }
     onClose();
   };
 
   const handleClear = () => {
     setStart(null);
     setEnd(null);
+    setSubmitError(null);
   };
 
-  const summaryText = !start
-    ? 'Tap a date — tap a second date to pick a range.'
-    : end
-      ? rangeTooLong
-        ? `Range exceeds ${MAX_DATE_RANGE_DAYS} days. Pick a shorter span.`
-        : `${formatShortDate(start)} – ${formatDisplayDate(end)} (${dayCount} days)`
-      : `${formatDisplayDate(start)} — tap another date for a range, or Apply.`;
+  const selectedKonselingSummary = useMemo(() => {
+    if (!expanded || expanded.length === 0) return '';
+    if (expanded.length === 1) {
+      const count = konselingCountFor(dateHistory[expanded[0]]);
+      return count !== undefined ? ` · ${count} Konseling` : '';
+    }
+    let known = 0;
+    let sum = 0;
+    expanded.forEach((iso) => {
+      const c = konselingCountFor(dateHistory[iso]);
+      if (c !== undefined) {
+        known += 1;
+        sum += c;
+      }
+    });
+    return known > 0 ? ` · ${sum} Konseling` : '';
+  }, [dateHistory, expanded]);
+
+  const hasError = Boolean(submitError) || rangeTooLong;
+  const summaryText = submitError
+    ? submitError
+    : !start
+      ? 'Tap a date — tap a second date to pick a range.'
+      : end
+        ? rangeTooLong
+          ? `Range exceeds ${MAX_DATE_RANGE_DAYS} days. Pick a shorter span.`
+          : `${formatShortDate(start)} – ${formatDisplayDate(end)} (${dayCount} days${selectedKonselingSummary})`
+        : `${formatDisplayDate(start)}${selectedKonselingSummary}`;
 
   const applyLabel = !start
-    ? 'Apply'
-    : end && dayCount > 1
-      ? `Use ${dayCount} days`
-      : 'Use date';
+    ? 'Add to queue'
+    : !validQty
+      ? 'Enter goal'
+      : end && dayCount > 1
+        ? `Add ${dayCount} days · ${parsedQty}`
+        : `Add · ${parsedQty}`;
 
   if (!visible) return null;
 
@@ -132,23 +251,29 @@ export function SketchCalendarModal({
       animationType="fade"
       transparent
       statusBarTranslucent
-      onRequestClose={onClose}
+      onRequestClose={() => {
+        Keyboard.dismiss();
+        onClose();
+      }}
     >
       <View
         style={[
           styles.backdrop,
           {
-            paddingTop: insets.top + spacing.lg,
-            paddingBottom: insets.bottom + spacing.lg,
-            paddingLeft: insets.left + spacing.lg,
-            paddingRight: insets.right + spacing.lg,
+            paddingTop: insets.top + spacing.md,
+            paddingBottom: insets.bottom + spacing.md + keyboardLift,
+            paddingLeft: insets.left + spacing.md,
+            paddingRight: insets.right + spacing.md,
           },
         ]}
       >
         <Pressable
           style={StyleSheet.absoluteFill}
           accessibilityLabel="Close calendar"
-          onPress={onClose}
+          onPress={() => {
+            Keyboard.dismiss();
+            onClose();
+          }}
         />
 
         <View style={styles.dialog}>
@@ -157,7 +282,10 @@ export function SketchCalendarModal({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Close calendar"
-              onPress={onClose}
+              onPress={() => {
+                Keyboard.dismiss();
+                onClose();
+              }}
               hitSlop={6}
               style={({ pressed }) => [
                 styles.closeButton,
@@ -169,6 +297,7 @@ export function SketchCalendarModal({
           </View>
 
           <ScrollView
+            ref={scrollRef}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.dialogBody}
@@ -177,13 +306,13 @@ export function SketchCalendarModal({
             <View
               style={[
                 styles.summaryStrip,
-                rangeTooLong && styles.summaryStripError,
+                hasError && styles.summaryStripError,
               ]}
             >
               <Text
                 style={[
                   styles.summaryText,
-                  rangeTooLong && styles.summaryTextError,
+                  hasError && styles.summaryTextError,
                 ]}
                 accessibilityLiveRegion="polite"
               >
@@ -263,6 +392,7 @@ export function SketchCalendarModal({
                     const isToday = iso === todayKey;
                     const isQueued = queuedSet.has(iso);
                     const hasRange = Boolean(start && end && start !== end);
+                    const konseling = konselingCountFor(dateHistory[iso]);
 
                     return (
                       <View key={iso} style={styles.daySlot}>
@@ -280,7 +410,7 @@ export function SketchCalendarModal({
 
                         <Pressable
                           accessibilityRole="button"
-                          accessibilityLabel={`${formatDisplayDate(iso)}${isQueued ? ', already in queue' : ''}`}
+                          accessibilityLabel={`${formatDisplayDate(iso)}${konseling !== undefined ? `, ${konseling} Konseling` : ''}${isQueued ? ', already in queue' : ''}`}
                           accessibilityState={{ selected: isEndpoint || isInRange }}
                           onPress={() => handleTapDay(iso)}
                           style={({ pressed }) => [
@@ -299,6 +429,18 @@ export function SketchCalendarModal({
                           >
                             {dayNum}
                           </Text>
+                          {konseling !== undefined ? (
+                            <Text
+                              style={[
+                                styles.dayCount,
+                                konseling === 0 && styles.dayCountZero,
+                                isEndpoint && styles.dayCountEndpoint,
+                              ]}
+                              numberOfLines={1}
+                            >
+                              {konseling}
+                            </Text>
+                          ) : null}
                           {isQueued ? (
                             <View
                               style={[
@@ -316,12 +458,122 @@ export function SketchCalendarModal({
               ))}
             </View>
 
-            {queuedDates.length > 0 ? (
-              <View style={styles.legendRow}>
-                <View style={styles.legendDot} accessibilityElementsHidden />
-                <Text style={styles.legendText}>Already in queue</Text>
+            {/* Legend */}
+            <View style={styles.legendRow}>
+              <View style={styles.legendItem}>
+                <Text style={styles.legendCountSample}>515</Text>
+                <Text style={styles.legendText}>Konseling</Text>
               </View>
-            ) : null}
+              {queuedDates.length > 0 ? (
+                <View style={styles.legendItem}>
+                  <View style={styles.legendDot} accessibilityElementsHidden />
+                  <Text style={styles.legendText}>In queue</Text>
+                </View>
+              ) : null}
+              {riwayatScan ? (
+                <Text style={styles.legendSync}>
+                  {`Sync ${riwayatScan.done}/${riwayatScan.total}…`}
+                </Text>
+              ) : null}
+            </View>
+
+            {/* Entries goal presets + Custom */}
+            <View style={styles.goalCard}>
+              <View style={styles.goalHeader}>
+                <Text style={styles.goalLabel}>Entries goal per date</Text>
+                {validQty ? (
+                  <Text style={styles.goalPreview}>{`${parsedQty} / day`}</Text>
+                ) : null}
+              </View>
+
+              <View style={styles.presetGrid}>
+                {GOAL_PRESETS.map((preset) => {
+                  const active = !customMode && parsedQty === preset;
+                  return (
+                    <Pressable
+                      key={preset}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Set goal to ${preset} entries`}
+                      accessibilityState={{ selected: active }}
+                      onPress={() => handlePickPreset(preset)}
+                      style={({ pressed }) => [
+                        styles.presetChip,
+                        active && styles.presetChipActive,
+                        pressed && styles.pressedSoft,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.presetChipText,
+                          active && styles.presetChipTextActive,
+                        ]}
+                      >
+                        {preset}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Enter custom entries goal"
+                  accessibilityState={{ selected: customMode }}
+                  onPress={handlePickCustom}
+                  style={({ pressed }) => [
+                    styles.presetChip,
+                    styles.presetChipCustom,
+                    customMode && styles.presetChipActive,
+                    pressed && styles.pressedSoft,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.presetChipText,
+                      customMode && styles.presetChipTextActive,
+                    ]}
+                  >
+                    Custom
+                  </Text>
+                </Pressable>
+              </View>
+
+              {customMode ? (
+                <View style={styles.customRow}>
+                  <TextInput
+                    ref={customInputRef}
+                    accessibilityLabel="Custom entries goal"
+                    style={styles.customInput}
+                    value={qtyText}
+                    onChangeText={(text) => {
+                      setQtyText(text.replace(/[^0-9]/g, ''));
+                      setSubmitError(null);
+                    }}
+                    onFocus={() =>
+                      setTimeout(
+                        () => scrollRef.current?.scrollToEnd({ animated: true }),
+                        120,
+                      )
+                    }
+                    onSubmitEditing={() => Keyboard.dismiss()}
+                    keyboardType="number-pad"
+                    returnKeyType="done"
+                    maxLength={5}
+                    placeholder="Enter goal (e.g. 250)"
+                    placeholderTextColor={colors.muted}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Done typing custom goal"
+                    onPress={() => Keyboard.dismiss()}
+                    style={({ pressed }) => [
+                      styles.customDoneBtn,
+                      pressed && styles.pressedSoft,
+                    ]}
+                  >
+                    <Text style={styles.customDoneText}>Done</Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
           </ScrollView>
 
           <View style={styles.footer}>
@@ -335,7 +587,7 @@ export function SketchCalendarModal({
             />
             <SketchButton
               label={applyLabel}
-              disabled={!start || rangeTooLong}
+              disabled={!start || rangeTooLong || !validQty}
               onPress={handleApply}
               style={styles.applyButton}
             />
@@ -367,7 +619,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingLeft: spacing.lg,
     paddingRight: spacing.sm,
-    paddingVertical: spacing.sm,
+    paddingVertical: spacing.xs,
     borderBottomWidth: 1.5,
     borderBottomColor: colors.ink,
     backgroundColor: colors.surface,
@@ -394,8 +646,8 @@ const styles = StyleSheet.create({
     opacity: 0.7,
   },
   dialogBody: {
-    padding: spacing.lg,
-    gap: spacing.md,
+    padding: spacing.md,
+    gap: spacing.sm,
   },
   summaryStrip: {
     paddingHorizontal: spacing.md,
@@ -426,8 +678,8 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
   },
   monthArrow: {
-    minWidth: 44,
-    minHeight: 44,
+    minWidth: 42,
+    minHeight: 42,
     borderRadius: radii.pill,
     borderWidth: 1.5,
     borderColor: colors.ink,
@@ -443,7 +695,7 @@ const styles = StyleSheet.create({
   monthCenter: {
     flex: 1,
     alignItems: 'center',
-    gap: 4,
+    gap: 3,
   },
   monthTitle: {
     fontFamily: fonts.sans,
@@ -481,7 +733,7 @@ const styles = StyleSheet.create({
     color: colors.muted,
   },
   grid: {
-    gap: 4,
+    gap: 3,
     padding: spacing.xs,
     borderRadius: radii.card,
     backgroundColor: colors.surface,
@@ -490,15 +742,15 @@ const styles = StyleSheet.create({
   },
   daySlot: {
     flex: 1,
-    height: 44,
+    height: 48,
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative',
   },
   rangeBand: {
     position: 'absolute',
-    top: 4,
-    bottom: 4,
+    top: 3,
+    bottom: 3,
     left: 0,
     right: 0,
     backgroundColor: colors.tealSoft,
@@ -510,11 +762,12 @@ const styles = StyleSheet.create({
     right: '50%',
   },
   dayButton: {
-    width: 38,
-    height: 38,
-    borderRadius: radii.pill,
+    width: 42,
+    height: 44,
+    borderRadius: radii.sm,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 1,
   },
   dayToday: {
     borderWidth: 1.5,
@@ -529,6 +782,7 @@ const styles = StyleSheet.create({
   dayText: {
     fontFamily: fonts.mono,
     fontSize: 13,
+    lineHeight: 15,
     color: colors.ink,
   },
   dayTextToday: {
@@ -537,9 +791,24 @@ const styles = StyleSheet.create({
   dayTextEndpoint: {
     color: colors.surfacePure,
   },
+  dayCount: {
+    fontFamily: fonts.mono,
+    fontSize: 9.5,
+    lineHeight: 11,
+    color: colors.tealDeep,
+  },
+  dayCountZero: {
+    color: colors.muted,
+    opacity: 0.65,
+  },
+  dayCountEndpoint: {
+    color: colors.tealSoft,
+    opacity: 1,
+  },
   queuedDot: {
     position: 'absolute',
-    bottom: 3,
+    top: 3,
+    right: 4,
     width: 5,
     height: 5,
     borderRadius: radii.pill,
@@ -550,9 +819,25 @@ const styles = StyleSheet.create({
   },
   legendRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
-    gap: 6,
+    justifyContent: 'space-between',
+    gap: spacing.sm,
     paddingHorizontal: spacing.xs,
+  },
+  legendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  legendCountSample: {
+    fontFamily: fonts.mono,
+    fontSize: 10,
+    color: colors.tealDeep,
+    backgroundColor: colors.tealSoft,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+    borderRadius: radii.pill,
   },
   legendDot: {
     width: 6,
@@ -564,6 +849,101 @@ const styles = StyleSheet.create({
     fontFamily: fonts.sans,
     fontSize: 12,
     color: colors.muted,
+  },
+  legendSync: {
+    fontFamily: fonts.mono,
+    fontSize: 11,
+    color: colors.tealDeep,
+  },
+  goalCard: {
+    padding: spacing.md,
+    borderRadius: radii.card,
+    backgroundColor: colors.surface,
+    borderWidth: 1.5,
+    borderColor: colors.divider,
+    gap: spacing.sm,
+  },
+  goalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  goalLabel: {
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.ink,
+  },
+  goalPreview: {
+    fontFamily: fonts.mono,
+    fontSize: 12,
+    color: colors.tealDeep,
+  },
+  presetGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  presetChip: {
+    minWidth: 54,
+    minHeight: 38,
+    paddingHorizontal: 11,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.divider,
+    backgroundColor: colors.paper,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  presetChipCustom: {
+    paddingHorizontal: 13,
+  },
+  presetChipActive: {
+    backgroundColor: colors.ink,
+    borderColor: colors.ink,
+  },
+  presetChipText: {
+    fontFamily: fonts.mono,
+    fontSize: 13,
+    color: colors.ink,
+  },
+  presetChipTextActive: {
+    color: colors.surfacePure,
+  },
+  customRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    marginTop: 2,
+  },
+  customInput: {
+    flex: 1,
+    minHeight: 44,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.md,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.surfacePure,
+    fontFamily: fonts.mono,
+    fontSize: 15,
+    color: colors.ink,
+  },
+  customDoneBtn: {
+    minHeight: 44,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.md,
+    borderWidth: 1.5,
+    borderColor: colors.ink,
+    backgroundColor: colors.tealDeep,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  customDoneText: {
+    fontFamily: fonts.sans,
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.surfacePure,
   },
   footer: {
     flexDirection: 'row',
