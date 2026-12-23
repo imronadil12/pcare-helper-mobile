@@ -40,14 +40,18 @@ export const ENGINE_SOURCE = `(() => {
   let lastRiwayatSig = '';
   let riwayatSyncTimer = null;
   let riwayatScanActive = false;
+  let riwayatScanMode = null;
   let riwayatScanCancelled = false;
+  let capturedRiwayatAjax = null;
+  let bgDrawSeq = 100;
+  const BG_CFG_STORAGE_KEY = '__pcareRiwayatBgCfg';
 
   function scheduleRiwayatSync(delayMs) {
-    if (riwayatScanActive) return;
+    if (riwayatScanActive && riwayatScanMode === 'dom') return;
     if (riwayatSyncTimer) clearTimeout(riwayatSyncTimer);
     riwayatSyncTimer = setTimeout(() => {
       riwayatSyncTimer = null;
-      if (!riwayatScanActive) reportCurrentRiwayat();
+      if (!(riwayatScanActive && riwayatScanMode === 'dom')) reportCurrentRiwayat();
     }, delayMs || 350);
   }
 
@@ -66,6 +70,25 @@ export const ENGINE_SOURCE = `(() => {
       doc.on('ajaxSend', function (_e, _xhr, s) {
         ajaxSendSeq += 1;
         lastAjaxInfo = shortUrl(s) + ':...';
+        try {
+          const reqUrl = String((s && s.url) || '');
+          if (/getPendaftarByPpkTgl/i.test(reqUrl)) {
+            const domDateEl = document.getElementById('bulanRiwayat');
+            const domKunjEl = document.getElementById('kunjSakitRiwayat');
+            capturedRiwayatAjax = {
+              url: reqUrl,
+              method: String((s && (s.type || s.method)) || 'GET').toUpperCase(),
+              data: s ? s.data : null,
+              contentType: s && typeof s.contentType === 'string' ? s.contentType : '',
+              headers:
+                s && s.headers && typeof s.headers === 'object'
+                  ? Object.assign({}, s.headers)
+                  : {},
+              domDate: domDateEl ? String(domDateEl.value || '').trim() : '',
+              domKunj: domKunjEl ? String(domKunjEl.value || '').trim() : '',
+            };
+          }
+        } catch (err) {}
       });
       doc.on('ajaxComplete', function (_e, xhr, s) {
         ajaxCompleteSeq += 1;
@@ -810,24 +833,22 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   /**
-   * Finds the exact count of Poli Konseling on a server-side paginated Riwayat table
-   * by jumping backward from the very last page over each non-Konseling Poli group
-   * (using its sequential per-Poli No), then verifying the final Konseling boundary.
+   * Shared Konseling counter across both background fetch() and DOM fallback.
+   * Jumps backward from the very last page over each non-Konseling Poli group
+   * using its sequential per-Poli No, then binary-searches the final boundary.
    */
-  async function locateLastKonselingCount(sec, shouldAbort) {
-    const meta0 = getRiwayatPageMeta(sec);
+  async function findKonselingCount(meta0, page0Rows, fetchPage, shouldAbort) {
     if (!meta0) return null;
     if (meta0.total === 0) return 0;
 
-    const firstPageRows = parseRiwayatVisibleRows(sec);
-    if (meta0.pages <= 1) {
+    if (meta0.pages <= 1 || page0Rows.length >= meta0.total) {
       let lastNo = 0;
       let count = 0;
-      for (let i = 0; i < firstPageRows.length; i++) {
-        if (firstPageRows[i].isKonseling) {
+      for (let i = 0; i < page0Rows.length; i++) {
+        if (page0Rows[i].isKonseling) {
           count += 1;
-          if (firstPageRows[i].no !== null && firstPageRows[i].no > lastNo) {
-            lastNo = firstPageRows[i].no;
+          if (page0Rows[i].no !== null && page0Rows[i].no > lastNo) {
+            lastNo = page0Rows[i].no;
           }
         }
       }
@@ -835,24 +856,33 @@ export const ENGINE_SOURCE = `(() => {
     }
 
     // Fast path: if the already-loaded page ends Konseling before another Poli starts.
-    if (firstPageRows.length > 0) {
+    if (page0Rows.length > 0) {
       let lastK0 = -1;
       let maxKNo0 = 0;
-      for (let i = 0; i < firstPageRows.length; i++) {
-        if (firstPageRows[i].isKonseling) {
+      for (let i = 0; i < page0Rows.length; i++) {
+        if (page0Rows[i].isKonseling) {
           lastK0 = i;
-          if (firstPageRows[i].no !== null && firstPageRows[i].no > maxKNo0) {
-            maxKNo0 = firstPageRows[i].no;
+          if (page0Rows[i].no !== null && page0Rows[i].no > maxKNo0) {
+            maxKNo0 = page0Rows[i].no;
           }
         }
       }
-      if (lastK0 >= 0 && lastK0 < firstPageRows.length - 1) {
+      if (lastK0 >= 0 && lastK0 < page0Rows.length - 1) {
         return maxKNo0 > 0 ? maxKNo0 : meta0.start + lastK0 + 1;
       }
     }
 
     const totalPages = meta0.pages;
     const pageLen = meta0.length > 0 ? meta0.length : 15;
+    const pageCache = {};
+    pageCache[meta0.page] = { meta: meta0, rows: page0Rows };
+    const loadPage = async (pageIdx) => {
+      if (pageCache[pageIdx]) return pageCache[pageIdx];
+      const res = await fetchPage(pageIdx);
+      if (res && res.meta) pageCache[pageIdx] = res;
+      return res;
+    };
+
     const visited = {};
     let highestNoKonselingPage = totalPages;
     let bestKonselingPage = -1;
@@ -870,11 +900,12 @@ export const ENGINE_SOURCE = `(() => {
       if (targetPage >= totalPages || visited[targetPage]) break;
       visited[targetPage] = true;
 
-      const meta = await goToRiwayatPage(sec, targetPage, shouldAbort);
+      const loaded = await loadPage(targetPage);
       if (shouldAbort && shouldAbort()) return null;
-      if (!meta || meta.page !== targetPage) break;
+      if (!loaded || !loaded.meta || loaded.meta.page !== targetPage) break;
 
-      const rows = parseRiwayatVisibleRows(sec);
+      const meta = loaded.meta;
+      const rows = loaded.rows || [];
       if (!rows.length) break;
 
       let lastKIdx = -1;
@@ -900,7 +931,18 @@ export const ENGINE_SOURCE = `(() => {
       const firstEntry1Based = meta.start + 1;
       if (firstNo !== null && firstNo > 0) {
         const prevGroupEnd = firstEntry1Based - firstNo;
-        if (prevGroupEnd <= 0) return 0;
+        if (prevGroupEnd <= 0) {
+          // Verify page 0 (already cached in bg mode) before returning 0 in case of deleted-row gaps.
+          const cached0 = pageCache[0];
+          if (cached0 && cached0.rows && cached0.rows.some((r) => r.isKonseling)) {
+            targetPage = targetPage > 1 ? Math.floor(targetPage / 2) : 0;
+            continue;
+          }
+          if (cached0 && cached0.rows && cached0.rows.length && cached0.rows[0].poli === rows[0].poli) {
+            return 0;
+          }
+          return 0;
+        }
         let nextPage = Math.floor((prevGroupEnd - 1) / pageLen);
         if (nextPage >= targetPage) nextPage = targetPage - 1;
         targetPage = nextPage;
@@ -920,10 +962,11 @@ export const ENGINE_SOURCE = `(() => {
       for (let guard = 0; guard < 8 && lo < hi; guard++) {
         if (shouldAbort && shouldAbort()) return null;
         const mid = hi - lo <= 2 ? lo + 1 : Math.floor((lo + hi + 1) / 2);
-        const meta = await goToRiwayatPage(sec, mid, shouldAbort);
+        const loaded = await loadPage(mid);
         if (shouldAbort && shouldAbort()) return null;
-        if (!meta || meta.page !== mid) break;
-        const rows = parseRiwayatVisibleRows(sec);
+        if (!loaded || !loaded.meta || loaded.meta.page !== mid) break;
+        const meta = loaded.meta;
+        const rows = loaded.rows || [];
         let lastKIdx = -1;
         let maxKNo = 0;
         for (let i = 0; i < rows.length; i++) {
@@ -945,6 +988,637 @@ export const ENGINE_SOURCE = `(() => {
     }
 
     return reachedStart ? 0 : null;
+  }
+
+  async function locateLastKonselingCount(sec, shouldAbort) {
+    const meta0 = getRiwayatPageMeta(sec);
+    if (!meta0) return null;
+    const firstPageRows = parseRiwayatVisibleRows(sec);
+    return findKonselingCount(
+      meta0,
+      firstPageRows,
+      async (pageIdx) => {
+        const meta = await goToRiwayatPage(sec, pageIdx, shouldAbort);
+        if (!meta) return null;
+        return { meta: meta, rows: parseRiwayatVisibleRows(sec) };
+      },
+      shouldAbort,
+    );
+  }
+
+  // ---- Background (DOM-free) Riwayat fetch using native window.fetch() ----
+  function decodeQueryPart(s) {
+    try {
+      return decodeURIComponent(String(s || '').replace(/\\+/g, ' '));
+    } catch (e) {
+      return String(s || '');
+    }
+  }
+
+  function parseQueryPairs(qs) {
+    const out = [];
+    const raw = String(qs || '').replace(/^\\?/, '');
+    if (!raw) return out;
+    const parts = raw.split('&');
+    for (let i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      const eq = parts[i].indexOf('=');
+      if (eq < 0) {
+        out.push([decodeQueryPart(parts[i]), '']);
+      } else {
+        out.push([decodeQueryPart(parts[i].slice(0, eq)), decodeQueryPart(parts[i].slice(eq + 1))]);
+      }
+    }
+    return out;
+  }
+
+  function flattenParams(val, prefix, out) {
+    const pairs = out || [];
+    if (val === null || val === undefined) return pairs;
+    if (typeof val === 'string') {
+      const parsed = parseQueryPairs(val);
+      for (let i = 0; i < parsed.length; i++) pairs.push(parsed[i]);
+      return pairs;
+    }
+    if (Array.isArray(val)) {
+      // Handle jQuery serializeArray() [{name, value}] at root level.
+      if (!prefix && val.length && val[0] && typeof val[0] === 'object' && 'name' in val[0]) {
+        for (let i = 0; i < val.length; i++) {
+          if (val[i] && val[i].name !== undefined) {
+            pairs.push([String(val[i].name), val[i].value == null ? '' : String(val[i].value)]);
+          }
+        }
+        return pairs;
+      }
+      for (let i = 0; i < val.length; i++) {
+        const item = val[i];
+        const key = prefix ? prefix + '[' + (typeof item === 'object' && item !== null ? i : '') + ']' : String(i);
+        if (item !== null && typeof item === 'object') {
+          flattenParams(item, key, pairs);
+        } else {
+          pairs.push([key, item == null ? '' : String(item)]);
+        }
+      }
+      return pairs;
+    }
+    if (typeof val === 'object') {
+      const keys = Object.keys(val);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = val[k];
+        if (typeof v === 'function') continue;
+        const fullKey = prefix ? prefix + '[' + k + ']' : k;
+        if (v !== null && typeof v === 'object') {
+          flattenParams(v, fullKey, pairs);
+        } else {
+          pairs.push([fullKey, v == null ? '' : String(v)]);
+        }
+      }
+    }
+    return pairs;
+  }
+
+  function encodePairs(pairs) {
+    const parts = [];
+    for (let i = 0; i < pairs.length; i++) {
+      parts.push(encodeURIComponent(pairs[i][0]) + '=' + encodeURIComponent(pairs[i][1]));
+    }
+    return parts.join('&');
+  }
+
+  function isDtBuiltinKey(key) {
+    return /^(draw|start|length|_|columns\\[|order\\[|search\\[|iDisplayStart|iDisplayLength|sEcho|sSearch|iSortCol|sSortDir|bSearchable|bSortable|mDataProp|sColumns|iColumns|iSortingCols)/i.test(
+      key,
+    );
+  }
+
+  function extractParamKeyFromFn(fnSrc, elId) {
+    if (!fnSrc || !elId) return null;
+    const patterns = [
+      new RegExp('\\\\.([A-Za-z0-9_$]+)\\\\s*=[^;\\\\n]*' + elId),
+      new RegExp('\\\\[[\\x27"]([^\\x27"]+)[\\x27"]\\\\]\\\\s*=[^;\\\\n]*' + elId),
+      new RegExp('[\\x27"]?([A-Za-z0-9_$-]+)[\\x27"]?\\\\s*:[^,\\\\n}]*' + elId),
+    ];
+    for (let i = 0; i < patterns.length; i++) {
+      const m = patterns[i].exec(fnSrc);
+      if (m && m[1] && !isDtBuiltinKey(m[1])) return m[1];
+    }
+    return null;
+  }
+
+  function loadCachedBgConfig() {
+    try {
+      if (typeof window.sessionStorage === 'undefined') return null;
+      const raw = window.sessionStorage.getItem(BG_CFG_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || !parsed.baseUrl || (!parsed.dateKey && !parsed.urlDateMode)) return null;
+      return parsed;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveCachedBgConfig(cfg) {
+    try {
+      if (typeof window.sessionStorage !== 'undefined' && cfg) {
+        window.sessionStorage.setItem(BG_CFG_STORAGE_KEY, JSON.stringify(cfg));
+      }
+    } catch (e) {}
+  }
+
+  function resolveUrlAbsolute(rawUrl) {
+    if (!rawUrl) return '';
+    try {
+      if (typeof URL === 'function' && window.location && window.location.href) {
+        return new URL(rawUrl, window.location.href).href;
+      }
+    } catch (e) {}
+    return rawUrl;
+  }
+
+  function buildBgRiwayatConfig() {
+    if (typeof window.fetch !== 'function') return null;
+    const sec = findRiwayatSection();
+    const existingDt = sec && sec.table ? getExistingDataTable(sec.table) : null;
+    const api = existingDt && existingDt.kind === 'v10' ? existingDt.api : null;
+    const settings = api && typeof api.settings === 'function' ? api.settings()[0] : null;
+    const ajaxCfg = settings ? settings.ajax : null;
+    const ajaxDataFnSrc = ajaxCfg && typeof ajaxCfg.data === 'function' ? String(ajaxCfg.data) : '';
+
+    let rawUrl = '';
+    if (capturedRiwayatAjax && capturedRiwayatAjax.url) {
+      rawUrl = capturedRiwayatAjax.url;
+    } else if (api && api.ajax && typeof api.ajax.url === 'function') {
+      try {
+        const u = api.ajax.url();
+        if (typeof u === 'string' && u) rawUrl = u;
+      } catch (e) {}
+    }
+    if (!rawUrl && typeof ajaxCfg === 'string') rawUrl = ajaxCfg;
+    if (!rawUrl && ajaxCfg && typeof ajaxCfg.url === 'string') rawUrl = ajaxCfg.url;
+    if (!rawUrl) return loadCachedBgConfig();
+
+    const absUrl = resolveUrlAbsolute(rawUrl);
+    const qIdx = absUrl.indexOf('?');
+    const baseUrl = qIdx >= 0 ? absUrl.slice(0, qIdx) : absUrl;
+    const urlQueryPairs = qIdx >= 0 ? parseQueryPairs(absUrl.slice(qIdx + 1)) : [];
+
+    const method = String(
+      (capturedRiwayatAjax && capturedRiwayatAjax.method) ||
+        (ajaxCfg && (ajaxCfg.type || ajaxCfg.method)) ||
+        (settings && settings.sServerMethod) ||
+        'GET',
+    ).toUpperCase();
+
+    let basePairs = urlQueryPairs.slice();
+    const capturedBase =
+      capturedRiwayatAjax && capturedRiwayatAjax.url
+        ? resolveUrlAbsolute(capturedRiwayatAjax.url).split('?')[0]
+        : '';
+    if (capturedRiwayatAjax && capturedBase === baseUrl && capturedRiwayatAjax.data) {
+      const capPairs = flattenParams(capturedRiwayatAjax.data);
+      for (let i = 0; i < capPairs.length; i++) basePairs.push(capPairs[i]);
+    } else {
+      let dtParams = null;
+      if (api && api.ajax && typeof api.ajax.params === 'function') {
+        try { dtParams = api.ajax.params(); } catch (e) {}
+      }
+      if (!dtParams && settings && settings.oAjaxData) {
+        dtParams = settings.oAjaxData;
+      }
+      if (!dtParams && ajaxCfg && typeof ajaxCfg.data === 'function') {
+        try {
+          const cols = (settings && Array.isArray(settings.aoColumns) ? settings.aoColumns : []).map(
+            (c, idx) => ({
+              data: typeof c.mData === 'string' || typeof c.mData === 'number' ? c.mData : idx,
+              name: c.sName || '',
+              searchable: c.bSearchable !== false,
+              orderable: c.bSortable !== false,
+              search: { value: '', regex: false },
+            }),
+          );
+          const seed = {
+            draw: 1,
+            columns: cols,
+            order: [],
+            start: 0,
+            length: (settings && settings._iDisplayLength > 0) ? settings._iDisplayLength : 15,
+            search: { value: '', regex: false },
+          };
+          const out = ajaxCfg.data(seed);
+          dtParams = out && typeof out === 'object' ? out : seed;
+        } catch (e) {}
+      }
+      if (dtParams) {
+        const dtPairs = flattenParams(dtParams);
+        for (let i = 0; i < dtPairs.length; i++) basePairs.push(dtPairs[i]);
+      }
+    }
+
+    if (basePairs.length === 0) {
+      const cached = loadCachedBgConfig();
+      if (cached) return cached;
+    }
+
+    const domDate =
+      (capturedRiwayatAjax && capturedRiwayatAjax.domDate) ||
+      (sec && sec.dateInput && String(sec.dateInput.value || '').trim()) ||
+      '';
+    const domIso = parsePcareDateToIso(domDate);
+    const domKunj =
+      (capturedRiwayatAjax && capturedRiwayatAjax.domKunj) ||
+      (sec && sec.jenisSelect && String(sec.jenisSelect.value || '').trim()) ||
+      '';
+    const sehatVal = (sec && sec.sehatOptionVal !== null && sec.sehatOptionVal !== undefined)
+      ? String(sec.sehatOptionVal)
+      : '0';
+
+    const findPair = (key) => {
+      for (let i = 0; i < basePairs.length; i++) {
+        if (basePairs[i][0] === key) return basePairs[i];
+      }
+      return null;
+    };
+
+    // Detect dateKey and format ('dmy' vs 'iso').
+    let dateKey = extractParamKeyFromFn(ajaxDataFnSrc, 'bulanRiwayat');
+    let dateFmt = 'dmy';
+    let urlDateMode = false;
+    if (dateKey) {
+      const p = findPair(dateKey);
+      if (p && /^\\d{4}-\\d{2}-\\d{2}$/.test(p[1])) dateFmt = 'iso';
+    }
+    if (!dateKey) {
+      for (let i = 0; i < basePairs.length; i++) {
+        const k = basePairs[i][0];
+        const v = String(basePairs[i][1] || '').trim();
+        if (isDtBuiltinKey(k)) continue;
+        if (domDate && v === domDate) {
+          dateKey = k;
+          dateFmt = /^\\d{4}-\\d{2}-\\d{2}$/.test(v) ? 'iso' : 'dmy';
+          break;
+        }
+        if (domIso && v === domIso) {
+          dateKey = k;
+          dateFmt = 'iso';
+          break;
+        }
+      }
+    }
+    if (!dateKey) {
+      for (let i = 0; i < basePairs.length; i++) {
+        const k = basePairs[i][0];
+        const v = String(basePairs[i][1] || '').trim();
+        if (isDtBuiltinKey(k)) continue;
+        if (/^\\d{2}-\\d{2}-\\d{4}$/.test(v)) {
+          dateKey = k;
+          dateFmt = 'dmy';
+          break;
+        }
+        if (/^\\d{4}-\\d{2}-\\d{2}$/.test(v)) {
+          dateKey = k;
+          dateFmt = 'iso';
+          break;
+        }
+      }
+    }
+    if (!dateKey) {
+      for (let i = 0; i < basePairs.length; i++) {
+        const k = basePairs[i][0];
+        if (!isDtBuiltinKey(k) && /tgl|tanggal|bulan|date/i.test(k)) {
+          dateKey = k;
+          dateFmt = /^\\d{4}-\\d{2}-\\d{2}$/.test(String(basePairs[i][1] || '')) ? 'iso' : 'dmy';
+          break;
+        }
+      }
+    }
+    if (!dateKey) {
+      if ((domDate && baseUrl.indexOf(domDate) >= 0) || /\\/\\d{2}-\\d{2}-\\d{4}(?:\\/|$)/.test(baseUrl)) {
+        urlDateMode = true;
+        dateFmt = 'dmy';
+      } else if ((domIso && baseUrl.indexOf(domIso) >= 0) || /\\/\\d{4}-\\d{2}-\\d{2}(?:\\/|$)/.test(baseUrl)) {
+        urlDateMode = true;
+        dateFmt = 'iso';
+      }
+    }
+    if (!dateKey && !urlDateMode) return loadCachedBgConfig();
+
+    // Detect kunjKey (Kunjungan Sehat filter parameter).
+    let kunjKey = extractParamKeyFromFn(ajaxDataFnSrc, 'kunjSakitRiwayat');
+    if (!kunjKey) {
+      for (let i = 0; i < basePairs.length; i++) {
+        const k = basePairs[i][0];
+        if (k === dateKey || isDtBuiltinKey(k)) continue;
+        if (/kunj|sakit|sehat|jns|jenis/i.test(k)) {
+          kunjKey = k;
+          break;
+        }
+      }
+    }
+    if (!kunjKey && domKunj && /^(0|1|0,1|true|false)$/i.test(domKunj)) {
+      for (let i = 0; i < basePairs.length; i++) {
+        const k = basePairs[i][0];
+        if (k === dateKey || isDtBuiltinKey(k)) continue;
+        if (String(basePairs[i][1] || '').trim() === domKunj) {
+          kunjKey = k;
+          break;
+        }
+      }
+    }
+    if (!kunjKey && domKunj && domKunj !== sehatVal) {
+      return loadCachedBgConfig();
+    }
+
+    const legacyDt = !!findPair('iDisplayStart');
+    const startKey = legacyDt ? 'iDisplayStart' : 'start';
+    const lengthKey = legacyDt ? 'iDisplayLength' : 'length';
+    const drawKey = legacyDt ? 'sEcho' : 'draw';
+    const lenPair = findPair(lengthKey);
+    const parsedLen = lenPair ? Number(lenPair[1]) : 15;
+    const pageLen = Number.isFinite(parsedLen) && parsedLen > 0 ? parsedLen : 15;
+
+    const headers = sec ? readRiwayatHeaders(sec) : [];
+    let noCol = headers.findIndex((h) => /^no\\.?$/i.test(h));
+    if (noCol < 0) noCol = 0;
+    let poliCol = headers.findIndex((h) => /poli|kegiatan/i.test(h));
+    if (poliCol < 0) poliCol = 5;
+
+    let noField = null;
+    let poliField = null;
+    if (settings && Array.isArray(settings.aoColumns)) {
+      const cNo = settings.aoColumns[noCol];
+      if (cNo && (typeof cNo.mData === 'string' || typeof cNo.mData === 'number')) {
+        noField = cNo.mData;
+      }
+      const cPoli = settings.aoColumns[poliCol];
+      if (cPoli && (typeof cPoli.mData === 'string' || typeof cPoli.mData === 'number')) {
+        poliField = cPoli.mData;
+      }
+    }
+
+    const reqHeaders = {};
+    const jq = window.jQuery || window.$;
+    const headerSources = [
+      jq && jq.ajaxSettings && jq.ajaxSettings.headers,
+      ajaxCfg && ajaxCfg.headers,
+      capturedRiwayatAjax && capturedRiwayatAjax.headers,
+    ];
+    for (let sIdx = 0; sIdx < headerSources.length; sIdx++) {
+      const src = headerSources[sIdx];
+      if (!src || typeof src !== 'object') continue;
+      const hk = Object.keys(src);
+      for (let j = 0; j < hk.length; j++) {
+        if (typeof src[hk[j]] === 'string') reqHeaders[hk[j]] = src[hk[j]];
+      }
+    }
+
+    const cfg = {
+      baseUrl: baseUrl,
+      method: method,
+      basePairs: basePairs,
+      contentType: (capturedRiwayatAjax && capturedRiwayatAjax.contentType) || '',
+      headers: reqHeaders,
+      dateKey: dateKey || null,
+      dateFmt: dateFmt,
+      urlDateMode: urlDateMode,
+      kunjKey: kunjKey || null,
+      sehatVal: sehatVal,
+      startKey: startKey,
+      lengthKey: lengthKey,
+      drawKey: drawKey,
+      pageLen: pageLen,
+      dataSrc: ajaxCfg && typeof ajaxCfg.dataSrc === 'string' ? ajaxCfg.dataSrc : '',
+      noCol: noCol,
+      poliCol: poliCol,
+      noField: noField,
+      poliField: poliField,
+    };
+    saveCachedBgConfig(cfg);
+    return cfg;
+  }
+
+  function readRowProp(row, path) {
+    if (row === null || row === undefined || path === null || path === undefined) return undefined;
+    if (typeof path === 'number') return row[path];
+    if (typeof path === 'string' && path) {
+      if (path in row) return row[path];
+      const parts = path.split('.');
+      let cur = row;
+      for (let i = 0; i < parts.length; i++) {
+        if (cur === null || cur === undefined) return undefined;
+        cur = cur[parts[i]];
+      }
+      return cur;
+    }
+    return undefined;
+  }
+
+  function resolveDataSrc(json, dataSrc) {
+    if (Array.isArray(json)) return json;
+    if (!json || typeof json !== 'object') return null;
+    if (dataSrc) {
+      const resolved = readRowProp(json, dataSrc);
+      if (Array.isArray(resolved)) return resolved;
+    }
+    if (Array.isArray(json.data)) return json.data;
+    if (Array.isArray(json.aaData)) return json.aaData;
+    return null;
+  }
+
+  function parseJsonRiwayatRows(rawRows, cfg) {
+    const out = [];
+    for (let i = 0; i < rawRows.length; i++) {
+      const row = rawRows[i];
+      if (!row) continue;
+      let rawNo;
+      let rawPoli;
+      if (Array.isArray(row)) {
+        rawNo = row[typeof cfg.noField === 'number' ? cfg.noField : cfg.noCol];
+        rawPoli = row[typeof cfg.poliField === 'number' ? cfg.poliField : cfg.poliCol];
+        if (rawPoli === undefined) rawPoli = row.join(' ');
+      } else if (typeof row === 'object') {
+        rawNo = readRowProp(row, cfg.noField);
+        if (rawNo === undefined) {
+          rawNo =
+            row.noUrut !== undefined
+              ? row.noUrut
+              : row.no !== undefined
+                ? row.no
+                : row.nomor !== undefined
+                  ? row.nomor
+                  : row.noAntrian !== undefined
+                    ? row.noAntrian
+                    : row.urut;
+        }
+        rawPoli = readRowProp(row, cfg.poliField);
+        if (rawPoli === undefined) {
+          rawPoli =
+            (row.poli && (row.poli.nmPoli || row.poli.nama)) ||
+            row.nmPoli ||
+            row.poliKegiatan ||
+            row.kegiatan ||
+            JSON.stringify(row);
+        }
+      } else {
+        rawPoli = String(row);
+      }
+      const noClean = String(rawNo !== undefined && rawNo !== null ? rawNo : '').replace(/<[^>]*>/g, '');
+      const noNum = Number(noClean.replace(/\\D/g, ''));
+      const poliText = String(rawPoli !== undefined && rawPoli !== null ? rawPoli : '')
+        .replace(/<[^>]*>/g, '')
+        .trim();
+      out.push({
+        no: Number.isFinite(noNum) && noNum > 0 ? noNum : null,
+        poli: poliText,
+        isKonseling: /\\bkonseling\\b/i.test(poliText),
+      });
+    }
+    return out;
+  }
+
+  async function fetchBgRiwayatPage(cfg, isoDate, pageIndex, drawNum) {
+    const start = pageIndex * cfg.pageLen;
+    const dateVal = cfg.dateFmt === 'iso' ? isoDate : formatTanggal(isoDate);
+    const pairs = [];
+    const seen = {};
+    const setOrPush = (k, v) => {
+      if (!k) return;
+      seen[k] = true;
+      for (let i = 0; i < pairs.length; i++) {
+        if (pairs[i][0] === k) {
+          pairs[i][1] = String(v);
+          return;
+        }
+      }
+      pairs.push([k, String(v)]);
+    };
+
+    for (let i = 0; i < cfg.basePairs.length; i++) {
+      const k = cfg.basePairs[i][0];
+      let v = cfg.basePairs[i][1];
+      if (k === 'search[value]' || k === 'sSearch' || /^columns\\[\\d+\\]\\[search\\]\\[value\\]$/.test(k)) {
+        v = '';
+      } else if (k === '_') {
+        v = String(Date.now());
+      }
+      pairs.push([k, v]);
+    }
+    if (cfg.dateKey) setOrPush(cfg.dateKey, dateVal);
+    if (cfg.kunjKey) setOrPush(cfg.kunjKey, cfg.sehatVal);
+    setOrPush(cfg.startKey, start);
+    setOrPush(cfg.lengthKey, cfg.pageLen);
+    setOrPush(cfg.drawKey, drawNum);
+    void seen;
+
+    let targetUrl = cfg.baseUrl;
+    if (cfg.urlDateMode) {
+      targetUrl = targetUrl.replace(
+        cfg.dateFmt === 'iso' ? /\\d{4}-\\d{2}-\\d{2}/ : /\\d{2}-\\d{2}-\\d{4}/,
+        dateVal,
+      );
+    }
+
+    const headers = Object.assign(
+      {
+        'X-Requested-With': 'XMLHttpRequest',
+        Accept: 'application/json, text/javascript, */*; q=0.01',
+      },
+      cfg.headers || {},
+    );
+    const init = {
+      method: cfg.method,
+      credentials: 'include',
+      cache: 'no-store',
+      headers: headers,
+    };
+    const encoded = encodePairs(pairs);
+    if (cfg.method === 'GET') {
+      if (encoded) targetUrl = targetUrl + (targetUrl.indexOf('?') >= 0 ? '&' : '?') + encoded;
+    } else {
+      headers['Content-Type'] =
+        cfg.contentType || 'application/x-www-form-urlencoded; charset=UTF-8';
+      init.body = encoded;
+    }
+
+    let timer = null;
+    let ctrl = null;
+    if (typeof AbortController === 'function') {
+      ctrl = new AbortController();
+      init.signal = ctrl.signal;
+      timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, 12000);
+    }
+    try {
+      const resp = await window.fetch(targetUrl, init);
+      if (!resp) return { ok: false };
+      if (resp.status === 401 || resp.status === 403) return { ok: false, authError: true };
+      if (!resp.ok) return { ok: false, status: resp.status };
+      const text = await resp.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch (e) {
+        return { ok: false, authError: /<html|login|masuk/i.test(text) };
+      }
+      const rawRows = resolveDataSrc(json, cfg.dataSrc);
+      if (!Array.isArray(rawRows)) return { ok: false };
+      const totalCandidates = [
+        json && json.recordsFiltered,
+        json && json.recordsTotal,
+        json && json.iTotalDisplayRecords,
+        json && json.iTotalRecords,
+      ];
+      let total = null;
+      for (let i = 0; i < totalCandidates.length; i++) {
+        const n = Number(totalCandidates[i]);
+        if (totalCandidates[i] !== undefined && totalCandidates[i] !== null && Number.isFinite(n) && n >= 0) {
+          total = n;
+          break;
+        }
+      }
+      if (total === null) total = rawRows.length;
+      const rows = parseJsonRiwayatRows(rawRows, cfg);
+      const meta = {
+        page: pageIndex,
+        pages: total > 0 ? Math.ceil(total / cfg.pageLen) : 0,
+        start: start,
+        end: Math.min(total, start + rawRows.length),
+        length: cfg.pageLen,
+        total: total,
+      };
+      return { ok: true, meta: meta, rows: rows, rawLen: rawRows.length };
+    } catch (e) {
+      return { ok: false };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function fetchBgRiwayatForDate(cfg, isoDate, shouldAbort) {
+    const p0 = await fetchBgRiwayatPage(cfg, isoDate, 0, ++bgDrawSeq);
+    if (shouldAbort && shouldAbort()) return { ok: false, cancelled: true };
+    if (!p0 || !p0.ok) return p0 || { ok: false };
+    let authError = false;
+    const konseling = await findKonselingCount(
+      p0.meta,
+      p0.rows,
+      async (pageIdx) => {
+        const res = await fetchBgRiwayatPage(cfg, isoDate, pageIdx, ++bgDrawSeq);
+        if (res && res.authError) authError = true;
+        return res && res.ok ? { meta: res.meta, rows: res.rows } : null;
+      },
+      shouldAbort,
+    );
+    if (authError) return { ok: false, authError: true };
+    if (shouldAbort && shouldAbort()) return { ok: false, cancelled: true };
+    return {
+      ok: true,
+      summary: {
+        date: isoDate,
+        total: p0.meta.total,
+        konseling: konseling,
+      },
+    };
   }
 
   async function fetchSingleRiwayat(sec, isoDate, shouldAbort, resolveKonseling) {
@@ -1002,6 +1676,27 @@ export const ENGINE_SOURCE = `(() => {
 
   async function checkRiwayatForDate(reqId, isoDate) {
     try {
+      const bgCfg = buildBgRiwayatConfig();
+      if (bgCfg && isoDate) {
+        const bgRes = await fetchBgRiwayatForDate(bgCfg, isoDate, null);
+        if (bgRes && bgRes.ok && bgRes.summary) {
+          post({
+            type: 'riwayatCount',
+            date: bgRes.summary.date,
+            total: bgRes.summary.total,
+            konseling: bgRes.summary.konseling,
+          });
+          post({
+            type: 'riwayatResult',
+            id: reqId,
+            ok: true,
+            date: bgRes.summary.date,
+            total: bgRes.summary.total,
+            konseling: bgRes.summary.konseling,
+          });
+          return;
+        }
+      }
       const sec = findRiwayatSection();
       if (!sec) {
         post({
@@ -1053,16 +1748,88 @@ export const ENGINE_SOURCE = `(() => {
       return;
     }
     const list = Array.isArray(isoDates) ? isoDates.filter((d) => typeof d === 'string') : [];
-    const sec = findRiwayatSection();
-    if (!sec || !sec.dateInput || !sec.refreshBtn) {
-      post({ type: 'riwayatScanDone', id: reqId, ok: false, scanned: 0, noSection: true });
-      return;
-    }
     riwayatScanActive = true;
     riwayatScanCancelled = false;
-    const origDateValue = String(sec.dateInput.value || '').trim();
     let scanned = 0;
+
     try {
+      // Prefer pure background fetch() using the DataTable's AJAX template (never touches visible DOM).
+      let bgCfg = buildBgRiwayatConfig();
+      if (!bgCfg && typeof window.fetch === 'function' && findRiwayatSection()) {
+        const waitEnd = Date.now() + 1800;
+        while (!bgCfg && Date.now() < waitEnd && !riwayatScanCancelled) {
+          await sleep(150);
+          bgCfg = buildBgRiwayatConfig();
+        }
+      }
+
+      if (bgCfg) {
+        riwayatScanMode = 'bg';
+        for (let i = 0; i < list.length; i++) {
+          if (riwayatScanCancelled) {
+            post({ type: 'riwayatScanDone', id: reqId, ok: false, scanned: scanned, cancelled: true });
+            return;
+          }
+          const iso = list[i];
+          post({ type: 'riwayatScanProgress', id: reqId, done: i + 1, total: list.length, date: iso });
+          const res = await fetchBgRiwayatForDate(bgCfg, iso, () => riwayatScanCancelled);
+          if (riwayatScanCancelled) {
+            post({ type: 'riwayatScanDone', id: reqId, ok: false, scanned: scanned, cancelled: true });
+            return;
+          }
+          if (res && res.authError) {
+            post({
+              type: 'riwayatScanDone',
+              id: reqId,
+              ok: false,
+              scanned: scanned,
+              error: 'PCARE session expired — sign in again to sync.',
+            });
+            return;
+          }
+          if (res && res.ok && res.summary) {
+            scanned += 1;
+            post({
+              type: 'riwayatCount',
+              date: res.summary.date,
+              total: res.summary.total,
+              konseling: res.summary.konseling,
+            });
+          }
+          if (i + 1 < list.length) {
+            await sleep(120);
+          }
+        }
+        post({ type: 'riwayatScanDone', id: reqId, ok: scanned > 0 || list.length === 0, scanned: scanned });
+        return;
+      }
+
+      // Fallback when page has no AJAX DataTable config (only allowed while paused).
+      const sec = findRiwayatSection();
+      if (!sec || !sec.dateInput || !sec.refreshBtn) {
+        post({
+          type: 'riwayatScanDone',
+          id: reqId,
+          ok: false,
+          scanned: 0,
+          noSection: true,
+          error: 'Open Pendaftaran Pasien once to enable background sync.',
+        });
+        return;
+      }
+      if (running) {
+        post({
+          type: 'riwayatScanDone',
+          id: reqId,
+          ok: false,
+          scanned: 0,
+          error: 'Background sync not ready yet — wait a moment or pause automation.',
+        });
+        return;
+      }
+
+      riwayatScanMode = 'dom';
+      const origDateValue = String(sec.dateInput.value || '').trim();
       for (let i = 0; i < list.length; i++) {
         if (riwayatScanCancelled || running) {
           post({ type: 'riwayatScanDone', id: reqId, ok: false, scanned: scanned, cancelled: true });
@@ -1094,7 +1861,7 @@ export const ENGINE_SOURCE = `(() => {
           await sleep(180);
         }
       }
-      // Restore the originally shown Riwayat date after finishing the batch scan.
+      // Restore the originally shown Riwayat date after finishing the DOM batch scan.
       const endSec = findRiwayatSection();
       if (endSec && endSec.dateInput && origDateValue && endSec.dateInput.value !== origDateValue) {
         const origIso = parsePcareDateToIso(origDateValue);
@@ -1113,6 +1880,7 @@ export const ENGINE_SOURCE = `(() => {
       });
     } finally {
       riwayatScanActive = false;
+      riwayatScanMode = null;
     }
   }
 
@@ -2103,7 +2871,7 @@ export const ENGINE_SOURCE = `(() => {
 
   window.PCareCore = {
     start: () => {
-      riwayatScanCancelled = true;
+      if (riwayatScanMode === 'dom') riwayatScanCancelled = true;
       abortReason = null;
       lastStatus = null;
       consecutiveFails = 0;

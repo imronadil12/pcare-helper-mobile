@@ -37,6 +37,7 @@ type Props = {
   queuedDates: string[];
   dateHistory: Record<string, DateRecord>;
   riwayatScan?: { done: number; total: number } | null;
+  riwayatScanError?: string | null;
   onScanLast30Days?: () => { ok: boolean; error?: string };
   onCancelRiwayatScan?: () => void;
   /** Returns an error string to keep the modal open, or null on success. */
@@ -71,6 +72,7 @@ export function SketchCalendarModal({
   queuedDates,
   dateHistory,
   riwayatScan = null,
+  riwayatScanError = null,
   onScanLast30Days,
   onCancelRiwayatScan,
   onConfirm,
@@ -216,6 +218,7 @@ export function SketchCalendarModal({
 
   const errorText =
     submitError ??
+    riwayatScanError ??
     (rangeTooLong
       ? `Range exceeds ${MAX_DATE_RANGE_DAYS} days. Pick a shorter span.`
       : null);

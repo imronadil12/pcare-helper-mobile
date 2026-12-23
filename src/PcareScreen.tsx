@@ -124,6 +124,7 @@ export function PcareScreen() {
   const [expanded, setExpanded] = useState(false);
   const [queueEditing, setQueueEditing] = useState(false);
   const [riwayatScan, setRiwayatScan] = useState<{ done: number; total: number } | null>(null);
+  const [riwayatScanError, setRiwayatScanError] = useState<string | null>(null);
   const [addressFocused, setAddressFocused] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
@@ -281,12 +282,18 @@ export function PcareScreen() {
           break;
         case 'riwayatScanProgress':
           if (message.id === riwayatScanIdRef.current) {
+            setRiwayatScanError(null);
             setRiwayatScan({ done: message.done, total: message.total });
           }
           break;
         case 'riwayatScanDone':
           if (message.id === riwayatScanIdRef.current) {
             setRiwayatScan(null);
+            if (!message.ok && !message.cancelled && message.error) {
+              setRiwayatScanError(message.error);
+            } else {
+              setRiwayatScanError(null);
+            }
             if (!message.noSection && (message.ok || message.scanned > 0)) {
               autoScannedRiwayatRef.current = true;
             }
@@ -492,8 +499,6 @@ export function PcareScreen() {
 
   const handleStart = useCallback(() => {
     Keyboard.dismiss();
-    riwayatScanIdRef.current += 1;
-    setRiwayatScan(null);
     void store.set('paused', 'false');
     autoReloadCountRef.current = 0;
     lastProgressAtRef.current = Date.now();
@@ -557,10 +562,7 @@ export function PcareScreen() {
   const startRiwayatScan = useCallback(
     (forceAll: boolean): { ok: boolean; error?: string } => {
       if (!engineReadyRef.current || !isPcareAppUrl(currentUrlRef.current)) {
-        return { ok: false, error: 'Open Pendaftaran Pasien page first.' };
-      }
-      if (!store.get().paused) {
-        return { ok: false, error: 'Pause automation first to scan 30 days.' };
+        return { ok: false, error: 'Open a signed-in PCARE page first.' };
       }
       const now = Date.now();
       const history = store.get().dateHistory;
@@ -580,6 +582,7 @@ export function PcareScreen() {
         return { ok: true };
       }
       const scanId = ++riwayatScanIdRef.current;
+      setRiwayatScanError(null);
       setRiwayatScan({ done: 0, total: targets.length });
       inject(
         `window.PCareCore && window.PCareCore.scanRiwayatDates && window.PCareCore.scanRiwayatDates(${scanId}, ${JSON.stringify(targets)}); true;`,
@@ -597,23 +600,24 @@ export function PcareScreen() {
   const handleCancelRiwayatScan = useCallback(() => {
     riwayatScanIdRef.current += 1;
     setRiwayatScan(null);
+    setRiwayatScanError(null);
     inject(
       'window.PCareCore && window.PCareCore.cancelRiwayatScan && window.PCareCore.cancelRiwayatScan(); true;',
     );
   }, [inject]);
 
-  // Automatically fetch the last 30 days from Riwayat once paused on Pendaftaran Pasien.
+  // Automatically fetch the last 30 days in the background once PCARE is open.
   useEffect(() => {
-    if (!engineReady || !state.paused || autoScannedRiwayatRef.current) return undefined;
+    if (!engineReady || autoScannedRiwayatRef.current) return undefined;
     if (!isPcareAppUrl(pageUrl)) return undefined;
     const timer = setTimeout(() => {
-      if (!engineReadyRef.current || !store.get().paused || autoScannedRiwayatRef.current) {
+      if (!engineReadyRef.current || autoScannedRiwayatRef.current) {
         return;
       }
       startRiwayatScan(false);
-    }, 900);
+    }, 1200);
     return () => clearTimeout(timer);
-  }, [engineReady, pageUrl, startRiwayatScan, state.paused]);
+  }, [engineReady, pageUrl, startRiwayatScan]);
 
   // Cloudflare Turnstile rejects the login when the WebView claims to be a
   // desktop browser (the spoofed user-agent conflicts with the real WebView
@@ -1227,6 +1231,7 @@ export function PcareScreen() {
               onSkip={handleSkip}
               onEditingChange={setQueueEditing}
               riwayatScan={riwayatScan}
+              riwayatScanError={riwayatScanError}
               onScanLast30Days={handleScanLast30Days}
               onCancelRiwayatScan={handleCancelRiwayatScan}
               variant="side"
@@ -1240,6 +1245,7 @@ export function PcareScreen() {
             onSkip={handleSkip}
             onEditingChange={setQueueEditing}
             riwayatScan={riwayatScan}
+            riwayatScanError={riwayatScanError}
             onScanLast30Days={handleScanLast30Days}
             onCancelRiwayatScan={handleCancelRiwayatScan}
           />

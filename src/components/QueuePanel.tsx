@@ -42,6 +42,7 @@ type Props = {
   onSkip?: () => void;
   onEditingChange?: (editing: boolean) => void;
   riwayatScan?: { done: number; total: number } | null;
+  riwayatScanError?: string | null;
   onScanLast30Days?: () => { ok: boolean; error?: string };
   onCancelRiwayatScan?: () => void;
   variant?: 'bottom' | 'side';
@@ -54,6 +55,7 @@ export const QueuePanel = memo(function QueuePanel({
   onSkip,
   onEditingChange,
   riwayatScan = null,
+  riwayatScanError = null,
   onScanLast30Days,
   onCancelRiwayatScan,
   variant = 'bottom',
@@ -262,6 +264,7 @@ export const QueuePanel = memo(function QueuePanel({
         queuedDates={state.tanggal}
         dateHistory={state.dateHistory}
         riwayatScan={riwayatScan}
+        riwayatScanError={riwayatScanError}
         onScanLast30Days={onScanLast30Days}
         onCancelRiwayatScan={onCancelRiwayatScan}
         onConfirm={handleCalendarConfirm}

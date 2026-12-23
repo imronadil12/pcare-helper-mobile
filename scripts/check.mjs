@@ -2108,4 +2108,178 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.equal(removedWarning, true, 'Must remove popup if still visible after close click');
 }
 
+// 4aa. Pure background window.fetch() Konseling scan: zero DOM mutation, works while
+//      automation is running, and works on other PCARE pages via sessionStorage cache.
+{
+  const pageLen = 15;
+  const makeDataset = (groups) => {
+    const rows = [];
+    for (const [poli, count] of groups) {
+      for (let i = 1; i <= count; i++) {
+        rows.push([String(i), '0001' + String(i).padStart(9, '0'), 'PESERTA ' + i, 'P', '25', poli, 'Aplikasi', 'Baru', '']);
+      }
+    }
+    return rows;
+  };
+  const datasetsByDmy = {
+    '07-12-2026': makeDataset([['Edukasi', 6], ['Konseling', 515], ['Imunisasi (BCG)', 22]]),
+    '08-12-2026': [],
+    '09-12-2026': makeDataset([['Konseling', 25]]),
+  };
+
+  let refreshClicks = 0;
+  let domPageDraws = 0;
+  let fetchCalls = 0;
+  const sessionMap = new Map();
+  const bulanRiwayat = { id: 'bulanRiwayat', value: '23-12-2026', dispatchEvent() {} };
+  const kunjSakitRiwayat = {
+    id: 'kunjSakitRiwayat',
+    selectedIndex: 1, // User is viewing "Kunjungan Sakit" on screen!
+    options: [
+      { value: '0,1', text: 'Semua' },
+      { value: '1', text: 'Kunjungan Sakit' },
+      { value: '0', text: 'Kunjungan Sehat' },
+    ],
+    dispatchEvent() {},
+    parentElement: null,
+  };
+  Object.defineProperty(kunjSakitRiwayat, 'value', {
+    get() { return this.options[this.selectedIndex].value; },
+    set(v) {
+      const idx = this.options.findIndex((o) => o.value === v);
+      if (idx >= 0) this.selectedIndex = idx;
+    },
+  });
+  const cariRiwayat = {
+    id: 'cariRiwayat',
+    innerText: 'Refresh',
+    disabled: false,
+    click() { refreshClicks += 1; },
+  };
+  const headerCells = ['No', 'No. KARTU', 'NAMA PESERTA', 'KELAMIN', 'USIA', 'POLI/KEGIATAN', 'SUMBER', 'STATUS', 'HAPUS']
+    .map((t) => ({ innerText: t }));
+  const exampleTable = {
+    id: 'example',
+    closest: () => null,
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes('thead') ? headerCells : []),
+  };
+  const exampleWrapper = {
+    id: 'example_wrapper',
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes('.dataTables_scrollHead') ? headerCells : []),
+  };
+  kunjSakitRiwayat.parentElement = {
+    querySelector: (sel) => (sel === 'table' ? exampleTable : null),
+    querySelectorAll: (sel) => (sel === 'table' ? [exampleTable] : []),
+  };
+
+  const mockFetch = async (url, init) => {
+    fetchCalls += 1;
+    assert.equal(init.credentials, 'include', 'Must include session cookies');
+    assert.equal(init.headers['X-Requested-With'], 'XMLHttpRequest');
+    const rawParams = init.method === 'GET' ? String(url).split('?')[1] || '' : String(init.body || '');
+    const sp = new URLSearchParams(rawParams);
+    assert.equal(sp.get('kunjSakit'), '0', 'Background fetch must force Kunjungan Sehat (0) even while UI shows Sakit (1)');
+    assert.equal(sp.get('search[value]'), '', 'Background fetch must clear on-screen table search filter');
+    const tgl = sp.get('tglDaftar');
+    const start = Number(sp.get('start') || 0);
+    const len = Number(sp.get('length') || pageLen);
+    const all = datasetsByDmy[tgl] || [];
+    const payload = {
+      draw: Number(sp.get('draw') || 1),
+      recordsTotal: all.length,
+      recordsFiltered: all.length,
+      data: all.slice(start, start + len),
+    };
+    return { ok: true, status: 200, text: async () => JSON.stringify(payload) };
+  };
+
+  const h = createEngineHarness(
+    { tanggal: [], dateGoals: {}, initialGoals: {}, paused: true, delayMs: 20, skipped: [] },
+    { initialToken: 'tok-valid', fastTimeout: true },
+  );
+  h.sandbox.fetch = mockFetch;
+  h.sandbox.sessionStorage = {
+    getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+    setItem: (k, v) => { sessionMap.set(k, String(v)); },
+  };
+  const dtApi = {
+    ajax: {
+      url: () => 'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/EntriDaftarDokkel/getPendaftarByPpkTgl',
+      params: () => ({
+        draw: 1,
+        start: 0,
+        length: pageLen,
+        search: { value: 'user-filter', regex: false },
+        tglDaftar: '23-12-2026',
+        kunjSakit: '1',
+      }),
+    },
+    settings: () => [{
+      ajax: {
+        url: 'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/EntriDaftarDokkel/getPendaftarByPpkTgl',
+        type: 'POST',
+      },
+      aoColumns: headerCells.map((_, idx) => ({ mData: idx })),
+    }],
+    page: Object.assign(
+      () => ({ draw() { domPageDraws += 1; } }),
+      { info: () => ({ page: 0, pages: 1, start: 0, end: 0, length: pageLen, recordsTotal: 0 }) },
+    ),
+    rows: () => ({ data: () => ({ toArray: () => [] }) }),
+  };
+  const fakeJq = (el) => {
+    if (el === exampleTable) return { DataTable: () => dtApi };
+    return { on() {}, trigger() {}, datepicker() {} };
+  };
+  fakeJq.active = 0;
+  fakeJq.fn = { dataTable: { isDataTable: (el) => el === exampleTable } };
+  h.sandbox.jQuery = fakeJq;
+  h.sandbox.$ = fakeJq;
+  const origGetById = h.sandbox.document.getElementById;
+  h.sandbox.document.getElementById = (id) => {
+    if (id === 'bulanRiwayat') return bulanRiwayat;
+    if (id === 'kunjSakitRiwayat') return kunjSakitRiwayat;
+    if (id === 'cariRiwayat') return cariRiwayat;
+    if (id === 'example') return exampleTable;
+    if (id === 'example_wrapper') return exampleWrapper;
+    return origGetById(id);
+  };
+
+  // Start background scan AND immediately call PCareCore.start() to confirm automation does not cancel it.
+  h.sandbox.PCareCore.scanRiwayatDates(501, ['2026-12-07', '2026-12-08', '2026-12-09']);
+  h.sandbox.PCareCore.start();
+  const dl1 = Date.now() + 5000;
+  while (Date.now() < dl1 && !h.messages.some((m) => m.type === 'riwayatScanDone' && m.id === 501)) {
+    await wait(30);
+  }
+  const done1 = h.messages.find((m) => m.type === 'riwayatScanDone' && m.id === 501);
+  assert.ok(done1 && done1.ok === true && done1.scanned === 3, `Expected 3 background scanned dates, got ${JSON.stringify(done1)}`);
+  const counts1 = Object.fromEntries(
+    h.messages.filter((m) => m.type === 'riwayatCount').map((m) => [m.date, m.konseling]),
+  );
+  assert.equal(counts1['2026-12-07'], 515);
+  assert.equal(counts1['2026-12-08'], 0);
+  assert.equal(counts1['2026-12-09'], 25);
+  assert.equal(bulanRiwayat.value, '23-12-2026', 'Must never mutate visible #bulanRiwayat');
+  assert.equal(kunjSakitRiwayat.value, '1', 'Must never mutate visible #kunjSakitRiwayat');
+  assert.equal(refreshClicks, 0, 'Must never click visible #cariRiwayat');
+  assert.equal(domPageDraws, 0, 'Must never paginate visible #example DataTable');
+  assert.equal(fakeJq.active, 0, 'Must not use jQuery.ajax or touch jQuery.active');
+  assert.ok(fetchCalls <= 8, `Expected <= 8 background fetch calls across 3 dates, took ${fetchCalls}`);
+  h.sandbox.PCareCore.pause();
+
+  // Simulate navigating away to another PCARE page (no #example / #bulanRiwayat / #kunjSakitRiwayat in DOM):
+  // sessionStorage cached config must still fetch in the background!
+  h.sandbox.document.getElementById = origGetById;
+  h.sandbox.PCareCore.scanRiwayatDates(502, ['2026-12-07']);
+  const dl2 = Date.now() + 4000;
+  while (Date.now() < dl2 && !h.messages.some((m) => m.type === 'riwayatScanDone' && m.id === 502)) {
+    await wait(30);
+  }
+  const done2 = h.messages.find((m) => m.type === 'riwayatScanDone' && m.id === 502);
+  assert.ok(done2 && done2.ok === true && done2.scanned === 1, `Expected off-page cached bg scan to succeed, got ${JSON.stringify(done2)}`);
+}
+
 console.log('All verification checks passed!');
