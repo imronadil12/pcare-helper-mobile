@@ -71,6 +71,7 @@ export const ENGINE_SOURCE = `(() => {
         ajaxCompleteSeq += 1;
         lastAjaxInfo = shortUrl(s) + ':' + (xhr ? xhr.status : '?');
         scheduleRiwayatSync(350);
+        setTimeout(dismissNoticePopups, 150);
       });
       doc.on('ajaxError', function (_e, xhr, s) {
         ajaxCompleteSeq += 1;
@@ -1140,7 +1141,8 @@ export const ENGINE_SOURCE = `(() => {
   const REFRESH_TEXT_RE = /REFRESH|MUAT ULANG|RELOAD|SESI HABIS|SESSION EXPIRED|HALAMAN.*KADALUARSA|KADALUARSA.*HALAMAN/i;
   const BLOCKED_ALERT_RE = /TIDAK|ERROR|GAGAL|NOT FOUND|DUPLIKAT|SUDAH TERDAFTAR|SUDAH DILAYANI/;
   const BLOCKED_MODAL_RE = /TIDAK TERDAFTAR|TIDAK AKTIF|NON[\\s-]*AKTIF|TIDAK DITEMUKAN|TIDAK DIKENAL|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT|PHK|DIBERHENTIKAN|MENINGGAL|TUNGGAKAN/i;
-  const INFO_BANNER_RE = /SKRINING RIWAYAT KESEHATAN|TINDAK LANJUT SKRINING/i;
+  const NOTICE_POPUP_RE = /PAKTA INTEGRITAS|APLIKASI HFIS|MASA BERLAKU SIP|PEMBAYARAN KAPITASI|SEGERA PERBARUI DATA SIP/i;
+  const INFO_BANNER_RE = /SKRINING RIWAYAT KESEHATAN|TINDAK LANJUT SKRINING|PAKTA INTEGRITAS|APLIKASI HFIS|MASA BERLAKU SIP|PEMBAYARAN KAPITASI|SEGERA PERBARUI DATA SIP/i;
   const CAPTCHA_MODAL_SEL = '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, .ui-dialog, [role="dialog"]';
   const TURNSTILE_WIDGET_SEL = '.cf-turnstile, iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"]';
   const RECAPTCHA_WIDGET_SEL = '.g-recaptcha, iframe[src*="recaptcha"]';
@@ -1608,9 +1610,64 @@ export const ENGINE_SOURCE = `(() => {
     return isVisible(modal);
   }
 
+  function dismissNoticePopups() {
+    const candidates = queryAllSafe(
+      document,
+      '.alert, .notify, .toast, .ui-pnotify, .gritter-item, .iziToast, .modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, .ui-dialog, [role="alert"], [role="dialog"]',
+    );
+    // Also inspect any container holding a visible .close / data-dismiss button (for custom yellow banners).
+    const closeBtns = queryAllSafe(
+      document,
+      'button.close, a.close, .close, [data-dismiss="alert"], [data-dismiss="modal"], .btn-close',
+    );
+    for (let i = 0; i < closeBtns.length; i++) {
+      const box =
+        (closeBtns[i].closest &&
+          closeBtns[i].closest('.alert, .modal, .bootbox, .notify, .panel, .box, .card, div')) ||
+        closeBtns[i].parentElement;
+      if (box && candidates.indexOf(box) === -1) candidates.push(box);
+    }
+
+    let dismissed = false;
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
+      if (!el || !isVisible(el)) continue;
+      if (isCaptchaContainer(el)) continue;
+      if (el.querySelector && el.querySelector('#txtnokartu')) continue;
+      const text = String(el.innerText || el.textContent || '').trim();
+      if (!text || !NOTICE_POPUP_RE.test(text)) continue;
+
+      const closeEl =
+        el.querySelector &&
+        el.querySelector(
+          'button.close, a.close, .close, [data-dismiss="alert"], [data-dismiss="modal"], .btn-close',
+        );
+      if (closeEl && typeof closeEl.click === 'function') {
+        try { closeEl.click(); } catch (e) {}
+      }
+      if (isVisible(el) && typeof el.remove === 'function') {
+        try { el.remove(); } catch (e) {}
+      }
+      dismissed = true;
+    }
+
+    if (dismissed) {
+      const anyModalOpen = queryAllSafe(document, '.modal.in, .modal.show, .bootbox').some(isVisible);
+      if (!anyModalOpen) {
+        queryAllSafe(document, '.modal-backdrop').forEach((b) => {
+          try { b.remove(); } catch (e) {}
+        });
+        if (document.body && document.body.classList) {
+          document.body.classList.remove('modal-open');
+        }
+      }
+    }
+    return dismissed;
+  }
+
   function clean() {
+    let hit = dismissNoticePopups();
     const modals = [...document.querySelectorAll('.modal.in, .modal.show, .bootbox')];
-    let hit = false;
     let keptCaptcha = false;
     modals.forEach((el) => {
       if (isVisible(el) && isCaptchaContainer(el)) {
@@ -2114,9 +2171,14 @@ export const ENGINE_SOURCE = `(() => {
     }, true);
   }
   signalReady();
+  dismissNoticePopups();
+  [350, 1000, 2200, 4000].forEach((ms) => setTimeout(dismissNoticePopups, ms));
   scheduleRiwayatSync(1200);
   if (document.readyState === 'loading') {
-    const announceWhenReady = () => signalReady();
+    const announceWhenReady = () => {
+      signalReady();
+      dismissNoticePopups();
+    };
     document.addEventListener('DOMContentLoaded', announceWhenReady);
     window.addEventListener('load', announceWhenReady);
   }

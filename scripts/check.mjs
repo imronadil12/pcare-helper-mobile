@@ -2062,4 +2062,50 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   assert.ok(drawCalls <= 3, `Expected <= 3 page jumps, got ${drawCalls}`);
 }
 
+// 4z. Auto-dismiss PCARE HFIS Pakta Integritas REMINDER! & SIP WARNING! popups on page load
+{
+  let reminderClosed = false;
+  let warningClosed = false;
+  let removedWarning = false;
+  const reminderAlert = {
+    innerText:
+      'REMINDER! Pastikan data tenaga dokter benar dan tertuang dalam Pakta Integritas pada Aplikasi HFIS untuk disetujui FKTP sebagai dasar pembayaran kapitasi.',
+    hidden: false,
+    querySelector(sel) {
+      if (sel.includes('.close')) {
+        return { click() { reminderClosed = true; reminderAlert.hidden = true; } };
+      }
+      return null;
+    },
+    remove() { reminderAlert.hidden = true; },
+  };
+  const warningBanner = {
+    innerText:
+      'WARNING! Terdapat data masa berlaku SIP tenaga medis yang sudah habis/akan habis. SEGERA PERBARUI data SIP dibawah ini pada Aplikasi HFIS',
+    hidden: false,
+    querySelector(sel) {
+      if (sel.includes('.close')) {
+        return { click() { warningClosed = true; } };
+      }
+      return null;
+    },
+    remove() { removedWarning = true; warningBanner.hidden = true; },
+  };
+
+  const h = createEngineHarness(
+    { tanggal: [], dateGoals: {}, initialGoals: {}, paused: true, delayMs: 20, skipped: [] },
+    { initialToken: 'tok-valid', fastTimeout: true },
+  );
+  const origQueryAll = h.sandbox.document.querySelectorAll;
+  h.sandbox.document.querySelectorAll = (sel) => {
+    if (sel.includes('.alert')) return [reminderAlert, warningBanner];
+    return origQueryAll(sel);
+  };
+  // Wait for the scheduled load sweep (fastTimeout caps setTimeout to <=30ms)
+  await wait(80);
+  assert.equal(reminderClosed, true, 'Must click close on HFIS Pakta Integritas REMINDER popup');
+  assert.equal(warningClosed, true, 'Must click close on SIP HFIS WARNING popup');
+  assert.equal(removedWarning, true, 'Must remove popup if still visible after close click');
+}
+
 console.log('All verification checks passed!');
