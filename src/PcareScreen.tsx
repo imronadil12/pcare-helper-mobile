@@ -124,6 +124,10 @@ export function PcareScreen() {
   const [engineReady, setEngineReady] = useState(false);
   const [pageUrl, setPageUrl] = useState('');
   const [statusText, setStatusText] = useState('PAUSED');
+  const [autoReloadCountdown, setAutoReloadCountdown] = useState<{
+    status: string;
+    seconds: number;
+  } | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [queueEditing, setQueueEditing] = useState(false);
   const [riwayatScan, setRiwayatScan] = useState<{ done: number; total: number } | null>(null);
@@ -729,21 +733,40 @@ export function PcareScreen() {
     statusTextRef.current = statusText;
   }, [statusText]);
 
+  const autoReloadDelayMs =
+    statusText === 'Refresh page required'
+      ? REFRESH_AUTO_RELOAD_MS
+      : statusText === 'Solve the human check…' ||
+          statusText === 'Solve the human check to sign in…'
+        ? HUMAN_CHECK_AUTO_RELOAD_MS
+        : null;
+
   // Auto-reload if the Refresh banner stays unpressed (>3s) or human check stays stuck (>12s).
   useEffect(() => {
-    const delayMs =
-      statusText === 'Refresh page required'
-        ? REFRESH_AUTO_RELOAD_MS
-        : statusText === 'Solve the human check…' ||
-            statusText === 'Solve the human check to sign in…'
-          ? HUMAN_CHECK_AUTO_RELOAD_MS
-          : null;
-    if (delayMs === null) return undefined;
-    const timer = setTimeout(() => {
-      handleReload();
-    }, delayMs);
-    return () => clearTimeout(timer);
-  }, [handleReload, statusText]);
+    if (autoReloadDelayMs === null) {
+      setAutoReloadCountdown(null);
+      return undefined;
+    }
+    const deadline = Date.now() + autoReloadDelayMs;
+    const initialSeconds = Math.ceil(autoReloadDelayMs / 1000);
+    setAutoReloadCountdown({ status: statusText, seconds: initialSeconds });
+    const interval = setInterval(() => {
+      const leftMs = deadline - Date.now();
+      if (leftMs <= 0) {
+        clearInterval(interval);
+        setAutoReloadCountdown(null);
+        handleReload();
+        return;
+      }
+      const nextSeconds = Math.ceil(leftMs / 1000);
+      setAutoReloadCountdown((prev) =>
+        prev?.status === statusText && prev.seconds === nextSeconds
+          ? prev
+          : { status: statusText, seconds: nextSeconds },
+      );
+    }, 250);
+    return () => clearInterval(interval);
+  }, [autoReloadDelayMs, handleReload, statusText]);
 
   // Stuck-page watchdog: reloads if a running PCARE page hangs loading (>35s)
   // or makes zero status progress (>65s), strictly skipping CAPTCHA/login/idle states.
@@ -900,6 +923,16 @@ export function PcareScreen() {
     statusText === 'Refresh page required' ||
     statusText.startsWith('Solve the human check') ||
     statusText.startsWith('Failed');
+  const autoReloadSecondsLeft =
+    autoReloadDelayMs === null
+      ? null
+      : autoReloadCountdown?.status === statusText
+        ? autoReloadCountdown.seconds
+        : Math.ceil(autoReloadDelayMs / 1000);
+  const displayStatus =
+    autoReloadSecondsLeft !== null && statusText !== 'Refresh page required'
+      ? `${statusText.replace(/…$/, '')} (${autoReloadSecondsLeft}s)`
+      : statusText;
 
   return (
     <View
@@ -938,13 +971,13 @@ export function PcareScreen() {
               </Pressable>
             </View>
             <View style={styles.statusSlot}>
-              <StatusChip status={statusText} />
+              <StatusChip status={displayStatus} />
             </View>
           </View>
         ) : null}
 
         <View style={styles.commandRow}>
-          {isPhoneLandscape ? <StatusChip status={statusText} /> : null}
+          {isPhoneLandscape ? <StatusChip status={displayStatus} /> : null}
           <SketchButton
             label={state.paused ? 'Start' : 'Pause'}
             icon={state.paused ? <PlayIcon /> : <PauseIcon />}
@@ -1007,7 +1040,11 @@ export function PcareScreen() {
             </Text>
           </View>
           <SketchButton
-            label="↻ Reload"
+            label={
+              autoReloadSecondsLeft !== null
+                ? `↻ Reload (${autoReloadSecondsLeft}s)`
+                : '↻ Reload'
+            }
             variant="pause"
             small
             quiet
