@@ -1886,12 +1886,20 @@ export const ENGINE_SOURCE = `(() => {
   }
 
   // ---- form writes ----
+  function findVisibleById(id) {
+    const matches = queryAllSafe(document, '[id="' + id + '"]');
+    const vis = matches.find(isVisible);
+    return vis || matches[0] || document.getElementById(id);
+  }
+
   function setField(id, val) {
-    const el = document.getElementById(id);
-    if (el) {
+    const matches = queryAllSafe(document, '[id="' + id + '"]');
+    const targets = matches.length ? matches : [document.getElementById(id)].filter(Boolean);
+    targets.forEach((el) => {
       el.value = val;
+      try { el.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
       el.dispatchEvent(new Event('change', { bubbles: true }));
-    }
+    });
   }
 
   function visibleAlerts() {
@@ -1909,7 +1917,7 @@ export const ENGINE_SOURCE = `(() => {
   const CAPTCHA_OK_RE = /BERHASIL|SUKSES|SUCCESS|TERVERIFIKASI|VERIFIED/i;
   const REFRESH_TEXT_RE = /REFRESH|MUAT ULANG|RELOAD|SESI HABIS|SESSION EXPIRED|HALAMAN.*KADALUARSA|KADALUARSA.*HALAMAN/i;
   const BLOCKED_ALERT_RE = /TIDAK|ERROR|GAGAL|NOT FOUND|DUPLIKAT|SUDAH TERDAFTAR|SUDAH DILAYANI/;
-  const BLOCKED_MODAL_RE = /TIDAK TERDAFTAR|TIDAK AKTIF|NON[\\s-]*AKTIF|TIDAK DITEMUKAN|TIDAK DIKENAL|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT|PHK|DIBERHENTIKAN|MENINGGAL|TUNGGAKAN/i;
+  const BLOCKED_MODAL_RE = /TIDAK TERDAFTAR|TIDAK AKTIF|NON[\\s-]*AKTIF|TIDAK DITEMUKAN|TIDAK DIKENAL|SUDAH TERDAFTAR|SUDAH DILAYANI|DUPLIKAT|PHK|DIBERHENTIKAN|MENINGGAL|TUNGGAKAN|BUKAN PESERTA|FASKES LAIN|PPK LAIN|TIDAK VALID|TIDAK SESUAI/i;
   const NOTICE_POPUP_RE = /PAKTA INTEGRITAS|APLIKASI HFIS|MASA BERLAKU SIP|PEMBAYARAN KAPITASI|SEGERA PERBARUI DATA SIP|BELUM ENTRI PELAYANAN|BELUM DILAKUKAN ENTRI DATA PELAYANAN|PENGENTRIAN DATA PELAYANAN PASIEN/i;
   const INFO_BANNER_RE = /SKRINING RIWAYAT KESEHATAN|TINDAK LANJUT SKRINING|PAKTA INTEGRITAS|APLIKASI HFIS|MASA BERLAKU SIP|PEMBAYARAN KAPITASI|SEGERA PERBARUI DATA SIP|BELUM ENTRI PELAYANAN|BELUM DILAKUKAN ENTRI DATA PELAYANAN|PENGENTRIAN DATA PELAYANAN PASIEN/i;
   const CAPTCHA_MODAL_SEL = '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, .ui-dialog, [role="dialog"]';
@@ -2040,12 +2048,14 @@ export const ENGINE_SOURCE = `(() => {
 
   function findBlockedModal() {
     return queryAllSafe(document, '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert, [role="dialog"]')
-      .find((m) =>
-        isVisible(m) &&
-        !isCaptchaContainer(m) &&
-        !REFRESH_TEXT_RE.test(m.innerText || m.textContent || '') &&
-        BLOCKED_MODAL_RE.test((m.innerText || m.textContent || '').toUpperCase()),
-      ) || null;
+      .find((m) => {
+        if (!isVisible(m) || isCaptchaContainer(m)) return false;
+        const txt = String(m.innerText || m.textContent || '');
+        if (!txt || REFRESH_TEXT_RE.test(txt) || CAPTCHA_TEXT_RE.test(txt) || NOTICE_POPUP_RE.test(txt)) {
+          return false;
+        }
+        return BLOCKED_MODAL_RE.test(txt.toUpperCase());
+      }) || null;
   }
 
   function dismissBlockedModal(modal) {
@@ -2067,8 +2077,11 @@ export const ENGINE_SOURCE = `(() => {
 
   // ---- search waiter (CAPTCHA + blocked-number detection) ----
   async function waitSearch(num, prevCard) {
-    // #btnCariPeserta was just clicked; wait before retrying unless a CAPTCHA finishes.
-    let nextClickAt = Date.now() + 15000;
+    // #btnCariPeserta was just clicked; cap retries & CAPTCHA cycles so mobile never loops forever.
+    let nextClickAt = Date.now() + 10000;
+    let searchBaseAjax = getAjaxActive();
+    let searchRetries = 0;
+    let captchaCycles = 0;
     let wasCaptchaPending = false;
     let sawCaptchaWidget = false;
     let rejectedToken = null;
@@ -2076,7 +2089,7 @@ export const ENGINE_SOURCE = `(() => {
 
     while (true) {
       if (abortReason) return abortReason;
-      if (!document.getElementById('txtnokartu') || !document.getElementById('btnCariPeserta')) {
+      if (!findVisibleById('txtnokartu') || !findVisibleById('btnCariPeserta')) {
         return 'navigated';
       }
 
@@ -2118,6 +2131,9 @@ export const ENGINE_SOURCE = `(() => {
 
       const openSearchModals = queryAllSafe(document, '.modal.in, .modal.show, .bootbox, .swal2-container, .sweet-alert')
         .filter((m) => isVisible(m) && !isCaptchaContainer(m));
+      if (openSearchModals.some((m) => NOTICE_POPUP_RE.test(m.innerText || m.textContent || ''))) {
+        dismissNoticePopups();
+      }
       if (openSearchModals.some((m) => REFRESH_TEXT_RE.test(m.innerText || m.textContent || ''))) {
         return 'refresh';
       }
@@ -2131,14 +2147,8 @@ export const ENGINE_SOURCE = `(() => {
       const captcha = getCaptchaState(rejectedToken);
 
       if (!captcha.modal) {
-        const found = isParticipantFound(num);
+        const found = isParticipantFound(num, prevCard);
         if (found.ok) return 'ok';
-        const radios = queryAllSafe(document, 'input[name="kunjSakitF"]');
-        const radioEnabled = radios.length
-          ? radios.some((r) => !r.disabled)
-          : !!(document.querySelector('input[name="kunjSakitF"]') && !document.querySelector('input[name="kunjSakitF"]').disabled);
-        const curCard = found.card.replace(/\\D/g, '');
-        if (radioEnabled && curCard && curCard !== prevCard) return 'ok';
       }
 
       if (captcha.pending || sawNewCaptchaAlert) {
@@ -2148,7 +2158,7 @@ export const ENGINE_SOURCE = `(() => {
           sawCaptchaWidget = true;
           if (sawNewCaptchaAlert) rejectedToken = captcha.token;
         } else if (sawNewCaptchaAlert) {
-          nextClickAt = Date.now() + 15000;
+          nextClickAt = Date.now() + 10000;
         }
         status('Solve the human check…');
         await sleep(250);
@@ -2160,26 +2170,38 @@ export const ENGINE_SOURCE = `(() => {
         wasCaptchaPending = false;
         sawCaptchaWidget = false;
         rejectedToken = null;
+        captchaCycles += 1;
+        if (captchaCycles >= 3) return 'timeout';
         idleTicks = 0;
         status('Searching…');
+        searchBaseAjax = getAjaxActive();
         nextClickAt = Date.now() + 2000;
       } else if (!uiHeld && Date.now() >= nextClickAt) {
+        // Don't double-click Search while the previous search AJAX is still in flight on slow mobile.
+        if (getAjaxActive() > searchBaseAjax && Date.now() < nextClickAt + 5000) {
+          idleTicks += 1;
+          await sleep(250);
+          continue;
+        }
+        if (searchRetries >= 2) return 'timeout';
+        searchRetries += 1;
         status('Searching…');
-        const searchBtn = document.getElementById('btnCariPeserta');
+        const searchBtn = findVisibleById('btnCariPeserta');
         if (searchBtn && !searchBtn.disabled) searchBtn.click();
-        nextClickAt = Date.now() + 15000;
+        searchBaseAjax = getAjaxActive();
+        nextClickAt = Date.now() + 10000;
       }
 
       if (!uiHeld) idleTicks += 1;
-      if (idleTicks >= 360) return 'timeout';
+      if (idleTicks >= 100) return 'timeout';
       await sleep(250);
     }
   }
 
   // ---- participant verification ----
-  function isParticipantFound(num) {
-    const cardEl = document.getElementById('lblnokartu');
-    const nameEl = document.getElementById('lblnmpst');
+  function isParticipantFound(num, prevCard) {
+    const cardEl = findVisibleById('lblnokartu');
+    const nameEl = findVisibleById('lblnmpst');
     const card = cardEl ? (cardEl.innerText || cardEl.textContent || cardEl.value || '') : '';
     const name = nameEl ? (nameEl.innerText || nameEl.textContent || nameEl.value || '') : '';
     const radios = queryAllSafe(document, 'input[name="kunjSakitF"]');
@@ -2188,20 +2210,30 @@ export const ENGINE_SOURCE = `(() => {
       : !!(document.querySelector('input[name="kunjSakitF"]') && !document.querySelector('input[name="kunjSakitF"]').disabled);
     const cardDigits = card.replace(/\\D/g, '');
     const numDigits = String(num).replace(/\\D/g, '');
-    const cardMatches = !!numDigits && (cardDigits === numDigits || cardDigits.indexOf(numDigits) === 0);
+    const cardTrim = cardDigits.replace(/^0+/, '');
+    const numTrim = numDigits.replace(/^0+/, '');
+    const cardMatches =
+      !!numDigits &&
+      (cardDigits === numDigits ||
+        cardDigits.indexOf(numDigits) === 0 ||
+        (!!numTrim && cardTrim === numTrim));
+    const cardChanged =
+      prevCard !== undefined && !!cardDigits && cardDigits !== String(prevCard).replace(/\\D/g, '');
+    const nameOk = name.trim().length > 1 && name.trim() !== '-';
     return {
-      ok: radioEnabled && cardMatches && name.trim().length > 1 && name.trim() !== '-',
-      card: card.trim(), name: name.trim(),
+      ok: radioEnabled && (cardMatches || cardChanged) && nameOk,
+      card: card.trim(),
+      name: name.trim(),
     };
   }
 
-  async function verifyParticipant(num) {
+  async function verifyParticipant(num, prevCard) {
     for (let i = 0; i < 25; i++) {
-      const s = isParticipantFound(num);
+      const s = isParticipantFound(num, prevCard);
       if (s.ok) return s;
       await sleep(8);
     }
-    return isParticipantFound(num);
+    return isParticipantFound(num, prevCard);
   }
 
   // ---- options (Sehat + Promotif Preventif tkp50 + Poli 021) ----
@@ -2683,7 +2715,7 @@ export const ENGINE_SOURCE = `(() => {
             continue;
           }
 
-          if (!document.getElementById('txtnokartu') || !document.getElementById('btnCariPeserta')) {
+          if (!findVisibleById('txtnokartu') || !findVisibleById('btnCariPeserta')) {
             status('Open Pendaftaran page…');
             await sleep(500);
             continue;
@@ -2695,7 +2727,8 @@ export const ENGINE_SOURCE = `(() => {
           pendingNumber = num;
           status('Running ' + num);
 
-          const prevCard = ((document.getElementById('lblnokartu') || {}).innerText || '').replace(/\\D/g, '');
+          const prevCardEl = findVisibleById('lblnokartu');
+          const prevCard = ((prevCardEl && (prevCardEl.innerText || prevCardEl.textContent || prevCardEl.value)) || '').replace(/\\D/g, '');
           setField('txttanggal', formatTanggal(date));
           setField('txtnokartu', num);
           const alreadyLoaded =
@@ -2711,7 +2744,7 @@ export const ENGINE_SOURCE = `(() => {
             reusedLoaded = false;
             if (!findCaptchaModal()) {
               const wasLoadedSameCard = isParticipantFound(num).ok;
-              const searchBtn = document.getElementById('btnCariPeserta');
+              const searchBtn = findVisibleById('btnCariPeserta');
               if (searchBtn) searchBtn.click();
               if (wasLoadedSameCard) await sleep(250);
             }
@@ -2752,7 +2785,7 @@ export const ENGINE_SOURCE = `(() => {
           }
           if (searchResult !== 'ok') throw new Error('Search did not complete: ' + searchResult);
 
-          const found = await verifyParticipant(num);
+          const found = await verifyParticipant(num, prevCard);
           if (!found.ok) throw new Error('Participant not confirmed after search');
           lastLoadedDate = date;
           status('Found ✓');

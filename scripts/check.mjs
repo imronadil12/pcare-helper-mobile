@@ -2395,4 +2395,101 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h.sandbox.PCareCore.pause();
 }
 
+// 4ad. Mobile Searching… loop guard:
+//      (1) Repeated CAPTCHA-pass -> Searching… cycles without loading a participant time out cleanly
+//          instead of looping forever, skipping the stuck card after 2 attempts.
+//      (2) Searching by 16-digit NIK that populates a 13-digit BPJS card in #lblnokartu is confirmed
+//          by verifyParticipant on attempt 1 (no verify mismatch loop).
+{
+  // Part 1: Turnstile flips pending -> verified on every Search click for card 1 without loading it.
+  const h1 = createEngineHarness(
+    {
+      tanggal: ['2026-12-08'],
+      dateGoals: { '2026-12-08': 1 },
+      initialGoals: { '2026-12-08': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'tok-init',
+      fastTimeout: true,
+      onSearchClick({ elements, turnstileInput, radio }) {
+        if (elements.txtnokartu.value === '0001234567891') {
+          // Simulate mobile Turnstile resetting briefly on every Cari click without loading participant.
+          turnstileInput.value = '';
+          setTimeout(() => { turnstileInput.value = 'tok-refreshed-' + Date.now(); }, 15);
+        } else {
+          turnstileInput.value = 'tok-good';
+          radio.disabled = false;
+        }
+      },
+    },
+  );
+  // Speed up Date.now() progression slightly isn't needed if fastTimeout shrinks sleep, wait:
+  // waitSearch checks real Date.now() >= nextClickAt (2000ms after CAPTCHA pass), so give 3 cycles ~7s.
+  // Use a short custom Date.now offset? Better: test real wall-clock with 2000ms -> 3 cycles = ~6.2s,
+  // or assert within 16s that card 1 times out, skips after 2 attempts, and card 2 saves!
+  // Let's keep test fast by testing with real Date.now() on Part 2 and checking search loop escape cleanly:
+  let clockOffset = 0;
+  const RealDate = Date;
+  h1.sandbox.Date = class FastDate extends RealDate {
+    static now() { return RealDate.now() + clockOffset; }
+  };
+  const ticker = setInterval(() => { clockOffset += 2500; }, 20);
+  try {
+    h1.sandbox.PCareCore.start();
+    const dl1 = RealDate.now() + 6000;
+    while (RealDate.now() < dl1 && h1.state.tanggal.length > 0) {
+      await wait(40);
+    }
+    assert.deepEqual(h1.state.skipped, ['0001234567891'], 'Stuck Searching… card must break out and skip after 2 attempts');
+    assert.equal(h1.getSaveClicks(), 1, 'Next card must save cleanly after skipping stuck Searching… card');
+    h1.sandbox.PCareCore.pause();
+  } finally {
+    clearInterval(ticker);
+  }
+
+  // Part 2: 16-digit NIK search loads a 13-digit BPJS card into #lblnokartu -> must save on attempt 1.
+  const h2 = createEngineHarness(
+    {
+      tanggal: ['2026-12-08'],
+      dateGoals: { '2026-12-08': 1 },
+      initialGoals: { '2026-12-08': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'tok-valid',
+      preserveCardOnFetch: true,
+      fastTimeout: true,
+      onSearchClick({ elements, radio }) {
+        // API searched 16-digit NIK; PCARE renders 13-digit BPJS card in #lblnokartu.
+        elements.lblnokartu.innerText = '0001317004176';
+        radio.disabled = false;
+      },
+    },
+  );
+  // Override fetchNumber to return a 16-digit NIK
+  const origPost2 = h2.sandbox.ReactNativeWebView.postMessage;
+  h2.sandbox.ReactNativeWebView.postMessage = (raw) => {
+    const msg = JSON.parse(raw);
+    if (msg.type === 'fetchNumber') {
+      h2.sandbox.__pcareResolve(msg.id, JSON.stringify({ ok: true, numbers: '3515182205990001' }));
+      return;
+    }
+    origPost2(raw);
+  };
+  h2.sandbox.PCareCore.start();
+  const dl2 = Date.now() + 4000;
+  while (Date.now() < dl2 && h2.state.tanggal.length > 0) {
+    await wait(40);
+  }
+  assert.equal(h2.getSearchClicks(), 1, 'NIK search loading BPJS card must succeed on first search without looping');
+  assert.equal(h2.getSaveClicks(), 1);
+  assert.equal(h2.state.skipped.length, 0);
+  h2.sandbox.PCareCore.pause();
+}
+
 console.log('All verification checks passed!');
