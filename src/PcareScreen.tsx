@@ -153,6 +153,8 @@ export function PcareScreen() {
   expandedRef.current = expanded;
   uiBusyRef.current = uiBusy;
   const [webViewKey, setWebViewKey] = useState(0);
+  const [clearingSession, setClearingSession] = useState(false);
+  const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState(false);
   const [reloadingUpdate, setReloadingUpdate] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -191,7 +193,12 @@ export function PcareScreen() {
     clearInjectTimers();
   }, [clearInjectTimers]);
 
-  useEffect(() => clearInjectTimers, [clearInjectTimers]);
+  useEffect(() => {
+    return () => {
+      clearInjectTimers();
+      if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
+    };
+  }, [clearInjectTimers]);
 
   const injectAutoLogin = useCallback((): boolean => {
     if (!store.get().autoLoginEnabled) {
@@ -690,6 +697,9 @@ export function PcareScreen() {
         setStartUrl(currentUrlRef.current || PCARE_URL);
         setWebViewKey((key) => key + 1);
       } else {
+        if (isPcareLoginUrl(currentUrlRef.current)) {
+          webViewRef.current?.clearCache?.(true);
+        }
         webViewRef.current?.reload();
       }
     },
@@ -700,6 +710,33 @@ export function PcareScreen() {
     autoReloadCountRef.current = 0;
     reloadWebView('Reloading…');
   }, [reloadWebView]);
+
+  /** Wipes Android WebView HttpOnly cookies + disk cache via a brief incognito mount, keeping saved logins and queue. */
+  const handleClearSession = useCallback(() => {
+    if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
+    autoReloadCountRef.current = 0;
+    resumeDesktopAfterLoginRef.current = false;
+    loginScriptReadyRef.current = false;
+    setLoadError(false);
+    markEngineNotReady();
+    statusTextRef.current = 'Clearing cache…';
+    setStatusText('Clearing cache…');
+    setSiteMode('phone');
+    currentUrlRef.current = PCARE_URL;
+    setStartUrl(PCARE_URL);
+    setPageUrl(PCARE_URL);
+    if (Platform.OS === 'web') {
+      setWebViewKey((key) => key + 1);
+      return;
+    }
+    webViewRef.current?.clearCache?.(true);
+    setClearingSession(true);
+    clearTimerRef.current = setTimeout(() => {
+      clearTimerRef.current = null;
+      setClearingSession(false);
+      setWebViewKey((key) => key + 1);
+    }, 350);
+  }, [markEngineNotReady]);
 
   // Auto-reload only on genuine stalls / repeated failures — never during CAPTCHA or login.
   const triggerAutoReload = useCallback(
@@ -1174,12 +1211,20 @@ export function PcareScreen() {
                   </Text>
                 </View>
               </View>
+            ) : clearingSession ? (
+              <WebView<unknown>
+                key={`clear-${webViewKey}`}
+                source={{ uri: 'about:blank' }}
+                incognito
+                style={styles.webview}
+              />
             ) : (
               <WebView<unknown>
               key={`${webViewKey}-${siteMode}`}
               ref={webViewRef}
               source={{ uri: startUrl }}
               userAgent={siteMode === 'desktop' ? DESKTOP_USER_AGENT : undefined}
+              cacheMode="LOAD_NO_CACHE"
               originWhitelist={[
                 'https://*',
                 'http://*',
@@ -1482,6 +1527,29 @@ export function PcareScreen() {
                   {addressBarVisible ? 'On' : 'Off'}
                 </Text>
               </View>
+            </Pressable>
+
+            <View style={styles.menuDivider} />
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Clear browser cache and cookies"
+              onPress={() => {
+                setShowToolsMenu(false);
+                handleClearSession();
+              }}
+              style={({ pressed }) => [
+                styles.menuRow,
+                pressed && styles.menuRowPressed,
+              ]}
+            >
+              <View style={styles.menuRowCopy}>
+                <Text style={styles.menuRowTitle}>Clear cache & cookies</Text>
+                <Text style={styles.menuRowMeta}>
+                  Fix login errors (keeps saved accounts)
+                </Text>
+              </View>
+              <Text style={styles.menuRowCue}>Reset</Text>
             </Pressable>
           </View>
         </Pressable>

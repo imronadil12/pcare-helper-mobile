@@ -122,9 +122,7 @@ export function createAutoLoginInjection(
   }
 
   function turnstileToken() {
-    var field = document.querySelector('input[name="cf-turnstile-response"]');
-    var value = field ? String(field.value || '').trim() : '';
-    if (value) return value;
+    // Match PCARE Login.js, which reads window.turnstile.getResponse() directly.
     try {
       if (window.turnstile && typeof window.turnstile.getResponse === 'function') {
         var response = window.turnstile.getResponse();
@@ -133,7 +131,35 @@ export function createAutoLoginInjection(
     } catch (error) {
       // Ignore while Turnstile widget is still initializing.
     }
-    return '';
+    var field = document.querySelector('input[name="cf-turnstile-response"]');
+    var value = field ? String(field.value || '').trim() : '';
+    return value;
+  }
+
+  function installLoginDiag() {
+    try {
+      var jq = window.jQuery || window.$;
+      if (!jq || typeof jq !== 'function' || window.__pcareLoginDiag) return;
+      window.__pcareLoginDiag = true;
+      jq(document).on('ajaxComplete.pcareLoginDiag', function (_e, xhr, settings) {
+        try {
+          var url = String((settings && settings.url) || '');
+          if (!/\\/Login\\/login(?:\\?|$)/i.test(url)) return;
+          var json = xhr && xhr.responseJSON;
+          var code = json && json.metaData ? json.metaData.code : null;
+          var httpStatus = xhr ? xhr.status : 0;
+          if (httpStatus >= 400 || (code !== null && String(code) !== '200')) {
+            var mixed = settings && settings.data
+              ? (typeof settings.data === 'string' ? settings.data : JSON.stringify(settings.data))
+              : '';
+            var ver = /v3(?:%3A|:)/i.test(mixed) ? 'v3' : /v2(?:%3A|:)/i.test(mixed) ? 'v2' : 'v1';
+            var hasHp = !!(settings && settings.headers && settings.headers['x-headerplus']);
+            var tag = String(code || httpStatus || 'err') + ' ' + ver + (hasHp ? '' : ' !hp');
+            report('Login error (' + tag + ')');
+          }
+        } catch (err) {}
+      });
+    } catch (err) {}
   }
 
   function tick() {
@@ -197,11 +223,13 @@ export function createAutoLoginInjection(
     }
 
     state.submitted = true;
+    installLoginDiag();
     report('Signing in…');
     stop();
     button.click();
   }
 
+  installLoginDiag();
   state.kick = tick;
   state.stop = stop;
   window.__pcareAutoLogin = state;
