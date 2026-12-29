@@ -2492,4 +2492,134 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h2.sandbox.PCareCore.pause();
 }
 
+// 4ae. BPJS WAF HTTP 403 ("Akses username diblokir") + in-flight Turnstile pool refill
+{
+  function attachAjaxBus(sandbox) {
+    const handlers = {};
+    const fakeJq = (el) => {
+      if (el === sandbox.document) {
+        return {
+          on(evt, fn) {
+            handlers[evt] = fn;
+          },
+        };
+      }
+      return { trigger() {}, datepicker() {} };
+    };
+    fakeJq.active = 0;
+    sandbox.jQuery = fakeJq;
+    sandbox.$ = fakeJq;
+    sandbox.__pcareAjaxProbe = false;
+    return {
+      jq: fakeJq,
+      fireSend(xhr, settings) {
+        if (handlers.ajaxSend) handlers.ajaxSend({}, xhr, settings);
+      },
+      fireComplete(xhr, settings) {
+        if (handlers.ajaxComplete) handlers.ajaxComplete({}, xhr, settings);
+      },
+    };
+  }
+
+  // Part 1: getPeserta resolves with HTTP 403 plain-text body and NO ajaxComplete
+  //         (exact simulation of PCARE SharedJS errorHandler crashing on undefined responseJSON).
+  let ajaxBus1 = null;
+  const h1 = createEngineHarness(
+    {
+      tanggal: ['2026-12-08'],
+      dateGoals: { '2026-12-08': 1 },
+      initialGoals: { '2026-12-08': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'tok-valid',
+      fastTimeout: true,
+      onSearchClick() {
+        const xhr = { readyState: 1, status: 0, responseText: '' };
+        ajaxBus1.jq.active += 1;
+        ajaxBus1.fireSend(xhr, { url: '/eclaim/EntriDaftarDokkel/getPeserta?noKartu=0001234567891' });
+        setTimeout(() => {
+          xhr.readyState = 4;
+          xhr.status = 403;
+          xhr.responseText = 'Akses username diblokir';
+          // Deliberately omit fireComplete & jQuery.active decrement!
+        }, 30);
+      },
+    },
+  );
+  ajaxBus1 = attachAjaxBus(h1.sandbox);
+
+  h1.sandbox.PCareCore.start();
+  const dl1 = Date.now() + 4000;
+  while (Date.now() < dl1 && !h1.statuses.some((s) => s.startsWith('Blocked:'))) {
+    await wait(30);
+  }
+  await wait(80);
+  assert.ok(
+    h1.statuses.includes('Blocked: Akses username diblokir'),
+    `Expected 403 blocked status, got ${JSON.stringify(h1.statuses)}`,
+  );
+  assert.equal(h1.state.paused, true, 'Must pause automation immediately on HTTP 403 block');
+  assert.equal(h1.getSearchClicks(), 1, 'Must not retry search after HTTP 403 block');
+  assert.equal(h1.state.skipped.length, 0, 'Must not skip the card on account-level 403 block');
+  assert.equal(
+    h1.messages.some((m) => m.type === 'reload'),
+    false,
+    'Must not auto-reload on HTTP 403 block',
+  );
+
+  // Part 2: PCareTurnstile resets the Turnstile pool input while getPeserta is in flight.
+  //         waitSearch must stay in Searching… without flashing Solve the human check… or double-clicking.
+  let ajaxBus2 = null;
+  const h2 = createEngineHarness(
+    {
+      tanggal: ['2026-12-08'],
+      dateGoals: { '2026-12-08': 1 },
+      initialGoals: { '2026-12-08': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'tok-pool-1',
+      fastTimeout: true,
+      onSearchClick({ turnstileInput, radio }) {
+        // PCareTurnstile.ambilSinkron() clears the widget input immediately as getPeserta fires.
+        turnstileInput.value = '';
+        const xhr = { readyState: 1, status: 0, responseText: '' };
+        ajaxBus2.jq.active += 1;
+        ajaxBus2.fireSend(xhr, { url: '/eclaim/EntriDaftarDokkel/getPeserta?noKartu=0001234567891' });
+        setTimeout(() => {
+          xhr.readyState = 4;
+          xhr.status = 200;
+          xhr.responseText = '{"metaData":{"code":200}}';
+          ajaxBus2.jq.active = Math.max(0, ajaxBus2.jq.active - 1);
+          ajaxBus2.fireComplete(xhr, { url: '/eclaim/EntriDaftarDokkel/getPeserta' });
+          radio.disabled = false;
+          setTimeout(() => {
+            turnstileInput.value = 'tok-pool-2';
+          }, 30);
+        }, 120);
+      },
+    },
+  );
+  ajaxBus2 = attachAjaxBus(h2.sandbox);
+
+  h2.sandbox.PCareCore.start();
+  const dl2 = Date.now() + 4000;
+  while (Date.now() < dl2 && h2.state.tanggal.length > 0) {
+    await wait(30);
+  }
+  assert.equal(
+    h2.statuses.includes('Solve the human check…'),
+    false,
+    `Must not flash Solve the human check… while getPeserta is in flight: ${JSON.stringify(h2.statuses)}`,
+  );
+  assert.equal(h2.getSearchClicks(), 1, 'Must not double-click Search while getPeserta is in flight');
+  assert.equal(h2.getSaveClicks(), 1, 'Must save cleanly once getPeserta completes');
+  h2.sandbox.PCareCore.pause();
+}
+
 console.log('All verification checks passed!');

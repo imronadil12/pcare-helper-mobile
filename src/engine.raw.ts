@@ -35,6 +35,10 @@ export const ENGINE_SOURCE = `(() => {
   let abortReason = null;
   let uiHeld = false;
   let lastAjaxInfo = '';
+  let lastSearchXhr = null;
+  let lastSearchSentAt = 0;
+  let lastSaveXhr = null;
+  let forbiddenMessage = '';
   let ajaxSendSeq = 0;
   let ajaxCompleteSeq = 0;
   let riwayatDrawSeq = 0;
@@ -68,11 +72,21 @@ export const ENGINE_SOURCE = `(() => {
         const parts = raw.split('/').filter(Boolean);
         return parts.length ? parts[parts.length - 1].slice(0, 14) : 'xhr';
       };
-      doc.on('ajaxSend', function (_e, _xhr, s) {
+      doc.on('ajaxSend', function (_e, xhr, s) {
         ajaxSendSeq += 1;
         lastAjaxInfo = shortUrl(s) + ':...';
         try {
           const reqUrl = String((s && s.url) || '');
+          if (/getpeserta/i.test(reqUrl) && xhr) {
+            lastSearchXhr = xhr;
+            lastSearchSentAt = Date.now();
+          } else if (
+            /simpan|insert|daftar/i.test(reqUrl) &&
+            !/getPendaftarByPpkTgl/i.test(reqUrl) &&
+            xhr
+          ) {
+            lastSaveXhr = xhr;
+          }
           if (/getPendaftarByPpkTgl/i.test(reqUrl)) {
             const domDateEl = document.getElementById('bulanRiwayat');
             const domKunjEl = document.getElementById('kunjSakitRiwayat');
@@ -2075,11 +2089,20 @@ export const ENGINE_SOURCE = `(() => {
     document.body.classList.remove('modal-open');
   }
 
+  function readForbiddenXhr(xhr) {
+    if (!xhr || xhr.readyState !== 4 || xhr.status !== 403) return '';
+    const j = xhr.responseJSON;
+    const metaMsg = j && j.metaData && j.metaData.message ? String(j.metaData.message).trim() : '';
+    if (metaMsg) return metaMsg;
+    const body = String(xhr.responseText || '').replace(/\\s+/g, ' ').trim();
+    return body && !/^</.test(body) ? body : 'HTTP 403 Forbidden';
+  }
+
   // ---- search waiter (CAPTCHA + blocked-number detection) ----
-  async function waitSearch(num, prevCard) {
+  async function waitSearch(num, prevCard, initialBaseAjax) {
     // #btnCariPeserta was just clicked; cap retries & CAPTCHA cycles so mobile never loops forever.
     let nextClickAt = Date.now() + 10000;
-    let searchBaseAjax = getAjaxActive();
+    let searchBaseAjax = typeof initialBaseAjax === 'number' ? initialBaseAjax : getAjaxActive();
     let searchRetries = 0;
     let captchaCycles = 0;
     let wasCaptchaPending = false;
@@ -2091,6 +2114,15 @@ export const ENGINE_SOURCE = `(() => {
       if (abortReason) return abortReason;
       if (!findVisibleById('txtnokartu') || !findVisibleById('btnCariPeserta')) {
         return 'navigated';
+      }
+
+      // PCARE's SharedJS errorHandler crashes on plain-text HTTP 403 ("Akses username diblokir"),
+      // preventing ajaxComplete and hiding the error on screen; inspect the XHR directly.
+      const blocked403 = readForbiddenXhr(lastSearchXhr);
+      if (blocked403) {
+        forbiddenMessage = blocked403;
+        lastSearchXhr = null;
+        return 'forbidden';
       }
 
       // Check alerts and blocked-participant modals BEFORE accepting found.ok:
@@ -2151,6 +2183,20 @@ export const ENGINE_SOURCE = `(() => {
         if (found.ok) return 'ok';
       }
 
+      // PCareTurnstile consumes a pooled token and calls turnstile.reset() while getPeserta
+      // is already in flight; don't mistake that background refill for a blocking human check.
+      const searchInFlight = !!(
+        lastSearchXhr &&
+        lastSearchXhr.readyState > 0 &&
+        lastSearchXhr.readyState < 4 &&
+        Date.now() - lastSearchSentAt < 15000
+      );
+      if (searchInFlight && !captcha.modal && !sawNewCaptchaAlert) {
+        status('Searching…');
+        await sleep(250);
+        continue;
+      }
+
       if (captcha.pending || sawNewCaptchaAlert) {
         wasCaptchaPending = true;
         idleTicks = 0;
@@ -2171,7 +2217,10 @@ export const ENGINE_SOURCE = `(() => {
         sawCaptchaWidget = false;
         rejectedToken = null;
         captchaCycles += 1;
-        if (captchaCycles >= 3) return 'timeout';
+        if (captchaCycles >= 3) {
+          logSearchTimeout('captchaCycles', searchRetries, captchaCycles, idleTicks);
+          return 'timeout';
+        }
         idleTicks = 0;
         status('Searching…');
         searchBaseAjax = getAjaxActive();
@@ -2183,19 +2232,53 @@ export const ENGINE_SOURCE = `(() => {
           await sleep(250);
           continue;
         }
-        if (searchRetries >= 2) return 'timeout';
+        if (searchRetries >= 2) {
+          logSearchTimeout('searchRetries', searchRetries, captchaCycles, idleTicks);
+          return 'timeout';
+        }
         searchRetries += 1;
         status('Searching…');
+        lastSearchXhr = null;
+        lastSearchSentAt = 0;
+        searchBaseAjax = getAjaxActive();
         const searchBtn = findVisibleById('btnCariPeserta');
         if (searchBtn && !searchBtn.disabled) searchBtn.click();
-        searchBaseAjax = getAjaxActive();
         nextClickAt = Date.now() + 10000;
       }
 
       if (!uiHeld) idleTicks += 1;
-      if (idleTicks >= 100) return 'timeout';
+      if (idleTicks >= 100) {
+        logSearchTimeout('idleTicks', searchRetries, captchaCycles, idleTicks);
+        return 'timeout';
+      }
       await sleep(250);
     }
+  }
+
+  function logSearchTimeout(why, retries, cycles, ticks) {
+    try {
+      const cEl = findVisibleById('lblnokartu');
+      const nEl = findVisibleById('lblnmpst');
+      const btn = findVisibleById('btnCariPeserta');
+      const radios = queryAllSafe(document, 'input[name="kunjSakitF"]');
+      const rEn = radios.some((r) => !r.disabled);
+      const cap = getCaptchaState(null);
+      const al = visibleAlerts().map((t) => t.slice(0, 60)).join(' | ');
+      const md = queryAllSafe(document, '.modal.in, .modal.show, .bootbox, [role="dialog"]')
+        .filter(isVisible)
+        .map((m) => String(m.innerText || m.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 80))
+        .join(' | ');
+      log(
+        'Search timeout(' + why + ') r=' + retries + ' c=' + cycles + ' t=' + ticks +
+        ' ajax=' + getAjaxActive() + ' last=' + (lastAjaxInfo || '-') +
+        ' btnDis=' + isButtonDisabled(btn) + ' rEn=' + rEn +
+        ' cardLen=' + String((cEl && (cEl.innerText || cEl.textContent || cEl.value)) || '').trim().length +
+        ' nameLen=' + String((nEl && (nEl.innerText || nEl.textContent || nEl.value)) || '').trim().length +
+        ' cap=' + cap.pending + '/' + cap.hasWidget + '/' + (cap.token ? cap.token.length : 0) +
+        (al ? ' alerts=[' + al + ']' : '') +
+        (md ? ' modals=[' + md + ']' : ''),
+      );
+    } catch (e) {}
   }
 
   // ---- participant verification ----
@@ -2538,6 +2621,12 @@ export const ENGINE_SOURCE = `(() => {
     while (Date.now() < dl) {
       if (abortReason) return { ok: false, aborted: true, reason: abortReason };
 
+      const saveBlocked403 = readForbiddenXhr(lastSaveXhr);
+      if (saveBlocked403) {
+        lastSaveXhr = null;
+        return { ok: false, forbidden: saveBlocked403 };
+      }
+
       const texts = visibleAlerts().filter((t) => !INFO_BANNER_RE.test(t));
       if (texts.length) {
         if (texts.some(isSaveSuccessText)) return { ok: true };
@@ -2742,13 +2831,17 @@ export const ENGINE_SOURCE = `(() => {
             reusedLoaded = true;
           } else {
             reusedLoaded = false;
+            lastSearchXhr = null;
+            lastSearchSentAt = 0;
+            forbiddenMessage = '';
+            const preSearchAjax = getAjaxActive();
             if (!findCaptchaModal()) {
               const wasLoadedSameCard = isParticipantFound(num).ok;
               const searchBtn = findVisibleById('btnCariPeserta');
               if (searchBtn) searchBtn.click();
               if (wasLoadedSameCard) await sleep(250);
             }
-            searchResult = await waitSearch(num, prevCard);
+            searchResult = await waitSearch(num, prevCard, preSearchAjax);
           }
           if (searchResult === 'paused') {
             abortReason = null;
@@ -2758,6 +2851,14 @@ export const ENGINE_SOURCE = `(() => {
           if (searchResult === 'skipped' || searchResult === 'navigated') {
             abortReason = null;
             continue;
+          }
+          if (searchResult === 'forbidden') {
+            const msg = forbiddenMessage || 'HTTP 403 Forbidden';
+            log('Blocked (403): ' + msg);
+            await set('paused', 'true');
+            abortReason = null;
+            status('Blocked: ' + msg.slice(0, 36));
+            return;
           }
           if (searchResult === 'refresh' || searchResult === 'refresh-manual') {
             const action = await waitForRefresh(
@@ -2857,6 +2958,7 @@ export const ENGINE_SOURCE = `(() => {
           // Let form change handlers settle before pressing Simpan.
           await sleep(300);
           lastAjaxInfo = '';
+          lastSaveXhr = null;
           const preSaveAjax = getAjaxActive();
           status('Saving…');
           if (
@@ -2883,6 +2985,13 @@ export const ENGINE_SOURCE = `(() => {
             }
             abortReason = null;
             continue;
+          }
+          if (saveOutcome.forbidden) {
+            log('Blocked on save (403): ' + saveOutcome.forbidden);
+            await set('paused', 'true');
+            abortReason = null;
+            status('Blocked: ' + saveOutcome.forbidden.slice(0, 36));
+            return;
           }
           if (saveOutcome.refresh) {
             const action = await waitForRefresh('PCARE requested refresh on save');

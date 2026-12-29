@@ -259,6 +259,8 @@ export function PcareScreen() {
       }
       if (message.type !== 'status' && message.type !== 'loginStatus') {
         console.log('[bridge]', message.type);
+      } else if (__DEV__) {
+        console.log('[status]', message.text);
       }
 
       switch (message.type) {
@@ -338,6 +340,7 @@ export function PcareScreen() {
           setStatusText(message.text);
           break;
         case 'loginErrorDetail':
+          console.log('[login-diag]', message.detail);
           setLoginErrorDetail(message.detail);
           break;
         case 'reload':
@@ -447,7 +450,6 @@ export function PcareScreen() {
         setStatusText('Login required');
         return undefined;
       }
-      if (!state.paused) resumeDesktopAfterLoginRef.current = true;
       loginScriptReadyRef.current = false;
       injectAutoLogin();
       const interval = setInterval(() => {
@@ -532,7 +534,6 @@ export function PcareScreen() {
     lastProgressAtRef.current = Date.now();
     setExpanded(false);
     if (isPcareLoginUrl(pageUrl)) {
-      resumeDesktopAfterLoginRef.current = true;
       if (!store.get().autoLoginEnabled) {
         inject(STOP_AUTO_LOGIN_INJECTION);
         setStatusText('Auto-login off');

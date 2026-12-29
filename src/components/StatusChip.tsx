@@ -13,6 +13,8 @@ function toneFor(status: string): Tone {
   const upper = status.toUpperCase();
   if (
     upper.includes('FAILED') ||
+    upper.includes('ERROR') ||
+    upper.startsWith('BLOCKED') ||
     upper.includes('BAD URL') ||
     upper.includes('UNAVAILABLE')
   ) {
