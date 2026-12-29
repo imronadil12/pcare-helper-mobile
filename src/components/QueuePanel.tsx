@@ -1,24 +1,15 @@
-import { type ComponentRef, memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
-  Keyboard,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
-  useWindowDimensions,
   View,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import {
-  formatDelaySeconds,
-  MIN_DELAY_MS,
-  parseDelaySecondsToMs,
-  store,
-} from '../store';
+import { formatDelaySeconds, store } from '../store';
 import {
   colors,
   fonts,
@@ -61,93 +52,23 @@ export const QueuePanel = memo(function QueuePanel({
   variant = 'bottom',
 }: Props) {
   const side = variant === 'side';
-  const insets = useSafeAreaInsets();
-  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
-  const [keyboardHeight, setKeyboardHeight] = useState(0);
-  const [focusedField, setFocusedField] = useState<'delay' | null>(null);
   const [lastQty, setLastQty] = useState(1000);
   const [addNotice, setAddNotice] = useState<string | null>(null);
   const [calendarOpen, setCalendarOpen] = useState(false);
-  const lastOrientationWidthRef = useRef(windowWidth);
-  const closedWindowHeightRef = useRef(windowHeight);
   const wasExpandedRef = useRef(expanded);
-  const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
-  const focusedFieldRef = useRef<'delay' | null>(null);
-
-  if (lastOrientationWidthRef.current !== windowWidth) {
-    lastOrientationWidthRef.current = windowWidth;
-    closedWindowHeightRef.current = windowHeight;
-  } else if (keyboardHeight === 0) {
-    // Only grow the baseline height so an early adjustResize shrink never poisons it.
-    closedWindowHeightRef.current = Math.max(
-      closedWindowHeightRef.current,
-      windowHeight,
-    );
-  }
-
-  const scrollFocusedIntoView = useCallback(() => {
-    scrollRef.current?.scrollToEnd({ animated: true });
-  }, []);
-
-  useEffect(() => {
-    if (Platform.OS === 'web') return undefined;
-    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const show = Keyboard.addListener(showEvent, (event) => {
-      setKeyboardHeight(event.endCoordinates?.height ?? 0);
-    });
-    const hide = Keyboard.addListener(hideEvent, () => {
-      setKeyboardHeight(0);
-      focusedFieldRef.current = null;
-      setFocusedField(null);
-    });
-    return () => {
-      show.remove();
-      hide.remove();
-    };
-  }, []);
 
   useEffect(() => {
     const wasExpanded = wasExpandedRef.current;
     wasExpandedRef.current = expanded;
     if (expanded || !wasExpanded) return;
-    Keyboard.dismiss();
-    focusedFieldRef.current = null;
-    setFocusedField(null);
     setCalendarOpen(false);
   }, [expanded]);
 
-  const editing = calendarOpen || focusedField !== null;
   useEffect(() => {
-    onEditingChange?.(editing);
-  }, [editing, onEditingChange]);
-
-  useEffect(() => {
-    if (keyboardHeight <= 0 || !expanded || !focusedFieldRef.current) return undefined;
-    const timer = setTimeout(() => scrollFocusedIntoView(), 150);
-    return () => clearTimeout(timer);
-  }, [expanded, keyboardHeight, scrollFocusedIntoView]);
-
-  const handleFieldFocus = useCallback(
-    (field: 'delay') => {
-      focusedFieldRef.current = field;
-      setFocusedField(field);
-      setTimeout(() => scrollFocusedIntoView(), 120);
-    },
-    [scrollFocusedIntoView],
-  );
-
-  const handleFieldBlur = useCallback((field: 'delay') => {
-    if (focusedFieldRef.current === field) {
-      focusedFieldRef.current = null;
-    }
-    setFocusedField((current) => (current === field ? null : current));
-  }, []);
+    onEditingChange?.(calendarOpen);
+  }, [calendarOpen, onEditingChange]);
 
   const handleOpenCalendar = useCallback(() => {
-    Keyboard.dismiss();
-    focusedFieldRef.current = null;
-    setFocusedField(null);
     setAddNotice(null);
     setCalendarOpen(true);
   }, []);
@@ -174,15 +95,6 @@ export const QueuePanel = memo(function QueuePanel({
     [],
   );
 
-  // Guard against double-padding on Android devices where adjustResize shrinks the window.
-  const windowShrunk = Math.max(0, closedWindowHeightRef.current - windowHeight);
-  const rawLift =
-    keyboardHeight > 0
-      ? Math.max(0, keyboardHeight - windowShrunk - insets.bottom)
-      : 0;
-  const keyboardLift = Math.min(rawLift, Math.max(0, Math.round(windowHeight * 0.55)));
-  const keyboardOpen = keyboardHeight > 0;
-
   const active = state.tanggal[0];
   const activeTotal = active
     ? (state.initialGoals[active] ?? state.dateGoals[active] ?? 0)
@@ -200,8 +112,6 @@ export const QueuePanel = memo(function QueuePanel({
         styles.shell,
         !side && styles.shellBottom,
         !side && expanded && styles.shellExpandedOverlay,
-        !side && expanded && keyboardOpen && styles.shellKeyboard,
-        expanded && keyboardLift > 0 && { paddingBottom: keyboardLift },
         side && styles.shellSide,
       ]}
     >
@@ -216,15 +126,12 @@ export const QueuePanel = memo(function QueuePanel({
             totalRemaining={totalRemaining}
             dateCount={state.tanggal.length}
             delayMs={state.delayMs}
-            keyboardOpen={keyboardOpen}
             onToggle={onToggle}
           />
         </View>
       ) : null}
 
-      {/* Keep the ScrollView mounted while collapsed so unsaved form drafts survive. */}
       <ScrollView
-        ref={scrollRef}
         style={[
           styles.scroll,
           side && styles.scrollSide,
@@ -248,12 +155,7 @@ export const QueuePanel = memo(function QueuePanel({
           ) : null}
         </View>
         <QueueLedger state={state} onSkip={onSkip} />
-        <PaceCard
-          state={state}
-          expanded={expanded}
-          onDelayFocus={() => handleFieldFocus('delay')}
-          onDelayBlur={() => handleFieldBlur('delay')}
-        />
+        <PaceCard state={state} />
       </ScrollView>
 
       <SketchCalendarModal
@@ -290,13 +192,11 @@ function PanelHeader({
   totalRemaining,
   dateCount,
   delayMs,
-  keyboardOpen,
   onToggle,
 }: {
   totalRemaining: number;
   dateCount: number;
   delayMs: number;
-  keyboardOpen: boolean;
   onToggle?: () => void;
 }) {
   const delayLabel = `${formatDelaySeconds(delayMs)}s`;
@@ -317,27 +217,11 @@ function PanelHeader({
         </View>
       </View>
       <View style={styles.headerActions}>
-        {keyboardOpen ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="Done editing"
-            onPress={() => Keyboard.dismiss()}
-            style={({ pressed }) => [
-              styles.donePill,
-              pressed && styles.pressedSoft,
-            ]}
-          >
-            <Text style={styles.donePillText}>Done</Text>
-          </Pressable>
-        ) : null}
         {onToggle ? (
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Hide queue panel"
-            onPress={() => {
-              Keyboard.dismiss();
-              onToggle();
-            }}
+            onPress={onToggle}
             style={({ pressed }) => [
               styles.hidePill,
               pressed && styles.pressedSoft,
@@ -594,91 +478,66 @@ function QueueLedger({
   );
 }
 
-function PaceCard({
-  state,
-  expanded,
-  onDelayFocus,
-  onDelayBlur,
-}: {
-  state: PcareState;
-  expanded: boolean;
-  onDelayFocus?: () => void;
-  onDelayBlur?: () => void;
-}) {
-  const [delayText, setDelayText] = useState(() =>
-    formatDelaySeconds(state.delayMs),
-  );
-  const editingDelayRef = useRef(false);
-  const delayInputRef = useRef<ComponentRef<typeof TextInput>>(null);
+const MIN_STEPPER_SEC = 1;
+const MAX_STEPPER_SEC = 60;
 
-  useEffect(() => {
-    if (!editingDelayRef.current) {
-      setDelayText(formatDelaySeconds(state.delayMs));
-    }
-  }, [state.delayMs]);
+function PaceCard({ state }: { state: PcareState }) {
+  const delaySec = Math.max(MIN_STEPPER_SEC, Math.round(state.delayMs / 1000));
+  const atMin = delaySec <= MIN_STEPPER_SEC;
+  const atMax = delaySec >= MAX_STEPPER_SEC;
 
-  const commitDelay = useCallback(() => {
-    editingDelayRef.current = false;
-    store.setDelay(parseDelaySecondsToMs(delayText));
-    setDelayText(formatDelaySeconds(store.get().delayMs));
-  }, [delayText]);
-
-  useEffect(() => {
-    if (!expanded && editingDelayRef.current) {
-      delayInputRef.current?.blur();
-      commitDelay();
-    }
-  }, [commitDelay, expanded]);
+  const stepDelay = (delta: number) => {
+    const next = Math.min(
+      MAX_STEPPER_SEC,
+      Math.max(MIN_STEPPER_SEC, delaySec + delta),
+    );
+    store.setDelay(next * 1000);
+  };
 
   return (
     <View style={styles.paceCard}>
       <View style={styles.delayRow}>
         <View style={styles.delayLabels}>
           <Text style={styles.settingTitle}>Delay between entries</Text>
-          <Text style={styles.settingHint}>
-            Minimum {formatDelaySeconds(MIN_DELAY_MS)} s
-          </Text>
+          <Text style={styles.settingHint}>Seconds between saves</Text>
         </View>
-        <View style={styles.delayInputWrap}>
-          <TextInput
-            ref={delayInputRef}
-            accessibilityLabel="Delay in seconds"
-            style={styles.delayInput}
-            value={delayText}
-            onFocus={() => {
-              editingDelayRef.current = true;
-              onDelayFocus?.();
-            }}
-            onBlur={() => {
-              commitDelay();
-              onDelayBlur?.();
-            }}
-            onChangeText={(text) => {
-              // Allow digits plus a single `.` or `,` decimal separator.
-              const cleaned = text.replace(',', '.').replace(/[^0-9.]/g, '');
-              const parts = cleaned.split('.');
-              const next =
-                parts.length > 2
-                  ? `${parts[0]}.${parts.slice(1).join('')}`
-                  : cleaned;
-              setDelayText(next);
-              const ms = parseDelaySecondsToMs(next);
-              if (Number.isFinite(ms) && ms >= MIN_DELAY_MS) {
-                store.setDelay(ms);
-              }
-            }}
-            onEndEditing={commitDelay}
-            onSubmitEditing={() => {
-              commitDelay();
-              Keyboard.dismiss();
-            }}
-            keyboardType="decimal-pad"
-            returnKeyType="done"
-            maxLength={6}
-            placeholder="3"
-            placeholderTextColor={colors.muted}
-          />
-          <Text style={styles.unitLabel}>s</Text>
+        <View style={styles.stepper}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Decrease delay by 1 second"
+            accessibilityState={{ disabled: atMin }}
+            disabled={atMin}
+            onPress={() => stepDelay(-1)}
+            hitSlop={4}
+            style={({ pressed }) => [
+              styles.stepperBtn,
+              atMin && styles.stepperBtnDisabled,
+              pressed && !atMin && styles.pressedSoft,
+            ]}
+          >
+            <Text style={styles.stepperBtnText}>−</Text>
+          </Pressable>
+          <Text
+            style={styles.stepperValue}
+            accessibilityLabel={`${formatDelaySeconds(state.delayMs)} seconds`}
+          >
+            {`${formatDelaySeconds(state.delayMs)}s`}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Increase delay by 1 second"
+            accessibilityState={{ disabled: atMax }}
+            disabled={atMax}
+            onPress={() => stepDelay(1)}
+            hitSlop={4}
+            style={({ pressed }) => [
+              styles.stepperBtn,
+              atMax && styles.stepperBtnDisabled,
+              pressed && !atMax && styles.pressedSoft,
+            ]}
+          >
+            <Text style={styles.stepperBtnText}>+</Text>
+          </Pressable>
         </View>
       </View>
 
@@ -728,9 +587,6 @@ const styles = StyleSheet.create({
     bottom: 0,
     zIndex: 20,
     elevation: 12,
-  },
-  shellKeyboard: {
-    maxHeight: '94%',
   },
   shellSide: {
     flex: 1,
@@ -803,21 +659,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
-  },
-  donePill: {
-    minHeight: 44,
-    paddingHorizontal: spacing.md,
-    borderRadius: radii.pill,
-    backgroundColor: colors.tealDeep,
-    borderWidth: 1.5,
-    borderColor: colors.ink,
-    justifyContent: 'center',
-  },
-  donePillText: {
-    fontFamily: fonts.sans,
-    fontSize: 13,
-    fontWeight: '700',
-    color: colors.surfacePure,
   },
   heading: {
     fontFamily: fonts.display,
@@ -1162,29 +1003,36 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: colors.muted,
   },
-  delayInputWrap: {
+  stepper: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
   },
-  delayInput: {
-    width: 78,
-    flexShrink: 0,
-    minHeight: 48,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radii.md,
+  stepperBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: radii.pill,
     borderWidth: 1.5,
     borderColor: colors.ink,
     backgroundColor: colors.surfacePure,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepperBtnDisabled: {
+    opacity: 0.35,
+  },
+  stepperBtnText: {
+    fontFamily: fonts.mono,
+    fontSize: 20,
+    lineHeight: 22,
+    color: colors.ink,
+  },
+  stepperValue: {
+    minWidth: 44,
+    textAlign: 'center',
     fontFamily: fonts.mono,
     fontSize: 16,
     color: colors.ink,
-    textAlign: 'right',
-  },
-  unitLabel: {
-    fontFamily: fonts.mono,
-    fontSize: 13,
-    color: colors.muted,
   },
   rowDivider: {
     height: 1,

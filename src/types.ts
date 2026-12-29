@@ -27,7 +27,7 @@ export type PcareState = {
   initialGoals: Record<string, number>;
   /** Defaults to true: the bot never auto-starts. */
   paused: boolean;
-  /** Inter-entry delay in ms. Minimum 200, UI default 3000 (3 s). */
+  /** Inter-entry delay in ms. Minimum 200, UI default 8000 (8 s). */
   delayMs: number;
   /** Blocked card numbers, never retried for the current run. */
   skipped: string[];
@@ -85,7 +85,7 @@ export const DEFAULT_STATE: PcareState = {
   dateGoals: {},
   initialGoals: {},
   paused: true,
-  delayMs: 3000,
+  delayMs: 8000,
   skipped: [],
   autoLoginEnabled: true,
   dateHistory: {},

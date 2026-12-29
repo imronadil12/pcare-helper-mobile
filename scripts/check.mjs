@@ -173,9 +173,9 @@ assert.ok(r3.error && r3.added === 0 && r3.skipped === 3);
   store.removeDate(d),
 );
 
-// Default delay is 3 s (3000 ms)
-assert.equal(store.get().delayMs, 3000);
-assert.equal(formatDelaySeconds(store.get().delayMs), '3');
+// Default delay is 8 s (8000 ms)
+assert.equal(store.get().delayMs, 8000);
+assert.equal(formatDelaySeconds(store.get().delayMs), '8');
 
 // Delay seconds <-> ms formatting & parsing (both `.` and `,` locales)
 assert.equal(formatDelaySeconds(300), '0.3');
