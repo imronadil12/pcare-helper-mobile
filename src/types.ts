@@ -72,6 +72,7 @@ type EngineMessageBase =
     }
   | { type: 'status'; text: string }
   | { type: 'loginStatus'; text: string }
+  | { type: 'loginErrorDetail'; detail: string }
   | { type: 'engineReady' }
   | { type: 'reload'; reason: string }
   | { type: 'log'; text: string };

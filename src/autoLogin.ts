@@ -25,11 +25,72 @@ export function isPcareAppUrl(url: string): boolean {
   }
 }
 
+const LOGIN_DIAG_SNIPPET = `
+  function installLoginDiag() {
+    try {
+      var jq = window.jQuery || window.$;
+      if (!jq || typeof jq !== 'function' || window.__pcareLoginDiag) return;
+      window.__pcareLoginDiag = true;
+      jq(document).on('ajaxComplete.pcareLoginDiag', function (_e, xhr, settings) {
+        try {
+          var url = String((settings && settings.url) || '');
+          if (!/\\/Login\\/login(?:\\?|$)/i.test(url)) return;
+          var json = xhr && xhr.responseJSON;
+          var code = json && json.metaData ? json.metaData.code : null;
+          var httpStatus = xhr ? xhr.status : 0;
+          if (httpStatus >= 400 || (code !== null && String(code) !== '200')) {
+            var mixed = settings && settings.data
+              ? (typeof settings.data === 'string' ? settings.data : JSON.stringify(settings.data))
+              : '';
+            var ver = /v3(?:%3A|:)/i.test(mixed) ? 'v3' : /v2(?:%3A|:)/i.test(mixed) ? 'v2' : 'v1';
+            var hasHp = !!(settings && settings.headers && settings.headers['x-headerplus']);
+            var tag = String(code || httpStatus || 'err') + ' ' + ver + (hasHp ? '' : ' !hp');
+            var csrfEl = document.querySelector('input[name="__RequestVerificationToken"]');
+            var csrfLen = csrfEl ? String(csrfEl.value || '').length : 0;
+            var tsLen = 0;
+            try {
+              var tsVal = window.turnstile && typeof window.turnstile.getResponse === 'function'
+                ? window.turnstile.getResponse() : '';
+              tsLen = String(tsVal || '').length;
+            } catch (e) {}
+            var ckNames = String(document.cookie || '')
+              .split(';')
+              .map(function (p) { return p.split('=')[0].trim(); })
+              .filter(Boolean)
+              .join(',');
+            var pem = String(window.HYBRID_SERVER_PUBKEY_PEM || '').replace(/-----[^-]+-----/g, '').replace(/\\s+/g, '');
+            var respText = String((xhr && xhr.responseText) || '').replace(/\\s+/g, ' ').slice(0, 220);
+            var detail =
+              'HTTP ' + httpStatus + ' | ' + ver + ' len=' + mixed.length +
+              ' | hp=' + (hasHp ? 1 : 0) + ' csrf=' + csrfLen + ' ts=' + tsLen +
+              ' | pub=' + pem.slice(0, 12) +
+              '\\nck: ' + (ckNames || '(none)') +
+              '\\nua: ' + String(navigator.userAgent || '') +
+              '\\nresp: ' + (respText || '(empty)');
+            if (window.ReactNativeWebView && typeof window.ReactNativeWebView.postMessage === 'function') {
+              window.ReactNativeWebView.postMessage(JSON.stringify({
+                type: 'loginStatus',
+                text: 'Login error (' + tag + ')'
+              }));
+              window.ReactNativeWebView.postMessage(JSON.stringify({
+                type: 'loginErrorDetail',
+                detail: detail
+              }));
+            }
+          }
+        } catch (err) {}
+      });
+    } catch (err) {}
+  }
+`;
+
 export const STOP_AUTO_LOGIN_INJECTION = `
 (function () {
   var state = window.__pcareAutoLogin;
   if (state && typeof state.stop === 'function') state.stop();
   window.__pcareAutoLogin = null;
+  ${LOGIN_DIAG_SNIPPET}
+  installLoginDiag();
 })();
 true;
 `;
@@ -136,31 +197,7 @@ export function createAutoLoginInjection(
     return value;
   }
 
-  function installLoginDiag() {
-    try {
-      var jq = window.jQuery || window.$;
-      if (!jq || typeof jq !== 'function' || window.__pcareLoginDiag) return;
-      window.__pcareLoginDiag = true;
-      jq(document).on('ajaxComplete.pcareLoginDiag', function (_e, xhr, settings) {
-        try {
-          var url = String((settings && settings.url) || '');
-          if (!/\\/Login\\/login(?:\\?|$)/i.test(url)) return;
-          var json = xhr && xhr.responseJSON;
-          var code = json && json.metaData ? json.metaData.code : null;
-          var httpStatus = xhr ? xhr.status : 0;
-          if (httpStatus >= 400 || (code !== null && String(code) !== '200')) {
-            var mixed = settings && settings.data
-              ? (typeof settings.data === 'string' ? settings.data : JSON.stringify(settings.data))
-              : '';
-            var ver = /v3(?:%3A|:)/i.test(mixed) ? 'v3' : /v2(?:%3A|:)/i.test(mixed) ? 'v2' : 'v1';
-            var hasHp = !!(settings && settings.headers && settings.headers['x-headerplus']);
-            var tag = String(code || httpStatus || 'err') + ' ' + ver + (hasHp ? '' : ' !hp');
-            report('Login error (' + tag + ')');
-          }
-        } catch (err) {}
-      });
-    } catch (err) {}
-  }
+  ${LOGIN_DIAG_SNIPPET}
 
   function tick() {
     if (state.stopped || state.submitted) return;

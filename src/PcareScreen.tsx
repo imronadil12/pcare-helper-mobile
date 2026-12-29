@@ -132,6 +132,7 @@ export function PcareScreen() {
   const [queueEditing, setQueueEditing] = useState(false);
   const [riwayatScan, setRiwayatScan] = useState<{ done: number; total: number } | null>(null);
   const [riwayatScanError, setRiwayatScanError] = useState<string | null>(null);
+  const [loginErrorDetail, setLoginErrorDetail] = useState<string | null>(null);
   const [addressFocused, setAddressFocused] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
@@ -335,6 +336,9 @@ export function PcareScreen() {
           statusTextRef.current = message.text;
           lastProgressAtRef.current = Date.now();
           setStatusText(message.text);
+          break;
+        case 'loginErrorDetail':
+          setLoginErrorDetail(message.detail);
           break;
         case 'reload':
           triggerAutoReloadRef.current(message.reason);
@@ -688,6 +692,7 @@ export function PcareScreen() {
   const reloadWebView = useCallback(
     (label: string) => {
       setLoadError(false);
+      setLoginErrorDetail(null);
       statusTextRef.current = label;
       setStatusText(label);
       lastProgressAtRef.current = Date.now();
@@ -718,6 +723,7 @@ export function PcareScreen() {
     resumeDesktopAfterLoginRef.current = false;
     loginScriptReadyRef.current = false;
     setLoadError(false);
+    setLoginErrorDetail(null);
     markEngineNotReady();
     statusTextRef.current = 'Clearing cache…';
     setStatusText('Clearing cache…');
@@ -1090,6 +1096,23 @@ export function PcareScreen() {
         </View>
       ) : null}
 
+      {loginErrorDetail ? (
+        <View style={styles.diagBanner}>
+          <Text style={styles.diagText} selectable>
+            {loginErrorDetail}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss login debug info"
+            onPress={() => setLoginErrorDetail(null)}
+            hitSlop={6}
+            style={styles.updateDismiss}
+          >
+            <Text style={styles.updateDismissText}>✕</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
       {isUpdatePending && !updateDismissed ? (
         <View style={styles.updateBanner} accessibilityLiveRegion="polite">
           <View style={styles.updateBannerLeft}>
@@ -1273,6 +1296,9 @@ export function PcareScreen() {
                 currentUrlRef.current = event.url;
                 setPageUrl(event.url);
 
+                if (isPcareAppUrl(event.url)) {
+                  setLoginErrorDetail(null);
+                }
                 if (isPcareLoginUrl(event.url)) {
                   markEngineNotReady();
                   if (siteMode === 'desktop') {
@@ -1849,6 +1875,27 @@ const styles = StyleSheet.create({
     fontFamily: fonts.mono,
     fontSize: 14,
     color: colors.muted,
+  },
+  diagBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    marginHorizontal: spacing.lg,
+    marginBottom: spacing.xs,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.md,
+    borderWidth: 1.5,
+    borderColor: colors.danger,
+    backgroundColor: colors.dangerSoft,
+  },
+  diagText: {
+    flex: 1,
+    fontFamily: fonts.monoRegular,
+    fontSize: 10.5,
+    lineHeight: 14,
+    color: colors.ink,
   },
   webArea: {
     flex: 1,
