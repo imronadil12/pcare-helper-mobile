@@ -118,6 +118,8 @@ export function PcareScreen() {
   const seenMessagesRef = useRef<Set<string>>(new Set());
   const bridgeConfirmedRef = useRef(false);
   const engineReadyRef = useRef(false);
+  const engineCtxRef = useRef<string | null>(null);
+  const navGenRef = useRef(0);
   const loginScriptReadyRef = useRef(false);
   const injectTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const resumeDesktopAfterLoginRef = useRef(false);
@@ -187,8 +189,10 @@ export function PcareScreen() {
   }, []);
 
   const markEngineNotReady = useCallback(() => {
+    navGenRef.current += 1;
     bridgeConfirmedRef.current = false;
     engineReadyRef.current = false;
+    engineCtxRef.current = null;
     setEngineReady(false);
     setRiwayatScan(null);
     clearInjectTimers();
@@ -216,22 +220,33 @@ export function PcareScreen() {
   }, [inject]);
 
   /**
-   * Inject the engine, then re-announce a few times. onLoadEnd can race
-   * client-side navigation, and the engineReady message can be lost in that
-   * window, so the retries ask any already-injected engine to identify itself.
+   * Inject the engine, stamping the current navigation generation so messages
+   * from an outgoing page during navigation are fenced off. Only `allowRebind`
+   * (called after the document commits on `onLoadEnd`) may rebind an already
+   * loaded document to the latest generation.
    */
-  const injectEngine = useCallback(() => {
-    clearInjectTimers();
-    inject(ENGINE_INJECTION);
-    injectTimersRef.current = [350, 900, 2000].map((delay) =>
-      setTimeout(() => {
-        if (engineReadyRef.current) return;
-        inject(
-          'window.PCareCore && window.PCareCore.__announce && window.PCareCore.__announce(); true;',
-        );
-      }, delay),
-    );
-  }, [clearInjectTimers, inject]);
+  const injectEngine = useCallback(
+    (allowRebind = false) => {
+      clearInjectTimers();
+      const gen = navGenRef.current;
+      const prefix = allowRebind
+        ? `window.__pcareNavGen = ${gen};`
+        : `if (!window.__pcareHelperLoaded) { window.__pcareNavGen = ${gen}; }`;
+      const suffix = allowRebind
+        ? '\nif (window.__pcareHelperLoaded && window.PCareCore && window.PCareCore.__announce) { window.PCareCore.__announce(); }\ntrue;'
+        : '';
+      inject(`${prefix}\n${ENGINE_INJECTION}${suffix}`);
+      injectTimersRef.current = [350, 900, 2000].map((delay) =>
+        setTimeout(() => {
+          if (engineReadyRef.current) return;
+          inject(
+            'window.PCareCore && window.PCareCore.__announce && window.PCareCore.__announce(); true;',
+          );
+        }, delay),
+      );
+    },
+    [clearInjectTimers, inject],
+  );
 
   const resolve = useCallback(
     (id: number, result: unknown) => {
@@ -246,6 +261,10 @@ export function PcareScreen() {
 
   const processEngineMessage = useCallback(
     (message: EngineMessage) => {
+      // Drop late messages from an outgoing document superseded by a newer navigation.
+      if (message.navGen != null && message.navGen !== navGenRef.current) {
+        return;
+      }
       // Both channels deliver every message; drop duplicates by context + sequence.
       if (message.seq != null) {
         const key = `${message.ctx ?? ''}:${message.seq}`;
@@ -347,12 +366,15 @@ export function PcareScreen() {
           triggerAutoReloadRef.current(message.reason);
           break;
         case 'engineReady': {
-          const wasReady = engineReadyRef.current;
+          const sameInstance =
+            engineReadyRef.current &&
+            Boolean(message.ctx && message.ctx === engineCtxRef.current);
           engineReadyRef.current = true;
+          engineCtxRef.current = message.ctx ?? null;
           setEngineReady(true);
           clearInjectTimers();
           lastProgressAtRef.current = Date.now();
-          if (wasReady) break;
+          if (sameInstance) break;
           pageLoadedAtRef.current = Date.now();
           if (uiBusyRef.current) {
             inject('window.PCareCore && window.PCareCore.setHold && window.PCareCore.setHold(true); true;');
@@ -367,6 +389,10 @@ export function PcareScreen() {
           }
           break;
         }
+        case 'needEngine':
+          markEngineNotReady();
+          injectEngine(true);
+          break;
         case 'log':
           console.log('[engine]', message.text);
           break;
@@ -374,7 +400,7 @@ export function PcareScreen() {
           break;
       }
     },
-    [clearInjectTimers, inject, isWebDevMock, resolve],
+    [clearInjectTimers, inject, injectEngine, isWebDevMock, markEngineNotReady, resolve],
   );
 
   const handleWebMockMessage = useCallback(
@@ -463,8 +489,13 @@ export function PcareScreen() {
     }
 
     if (engineReady) return undefined;
-    injectEngine();
-    const interval = setInterval(() => injectEngine(), 1500);
+    // Don't probe at t=0ms while a navigation is still loading (would hit the
+    // outgoing page before the new document commits); onLoadEnd injects on
+    // commit and the 1500ms interval still covers hanging subresources.
+    if (loadingSinceRef.current === null) {
+      injectEngine(false);
+    }
+    const interval = setInterval(() => injectEngine(false), 1500);
     return () => clearInterval(interval);
   }, [
     credentials.error,
@@ -522,7 +553,7 @@ export function PcareScreen() {
         return;
       }
       await store.ready;
-      if (!engineReadyRef.current) injectEngine();
+      injectEngine(true);
     },
     [injectAutoLogin, injectEngine, markEngineNotReady],
   );
@@ -550,16 +581,14 @@ export function PcareScreen() {
           ? Math.max(0, PAGE_LOAD_SETTLE_MS - (Date.now() - pageLoadedAtRef.current))
           : 0;
       setStatusText(settleLeft > 0 ? 'Waiting for page…' : 'Starting…');
-      inject(`window.PCareCore && window.PCareCore.start(${settleLeft}); true;`);
+      inject(
+        `(function(){if(window.PCareCore&&window.PCareCore.start){window.PCareCore.start(${settleLeft});}else if(window.ReactNativeWebView&&window.ReactNativeWebView.postMessage){window.ReactNativeWebView.postMessage(JSON.stringify({type:'needEngine'}));}})();true;`,
+      );
     } else {
       setStatusText('Waiting for PCARE page…');
-      // The engine may already be present but its ready message raced the
-      // navigation — ask it to announce itself now.
-      inject(
-        'window.PCareCore && window.PCareCore.__announce && window.PCareCore.__announce(); true;',
-      );
+      injectEngine(false);
     }
-  }, [engineReady, inject, injectAutoLogin, pageUrl]);
+  }, [engineReady, inject, injectAutoLogin, injectEngine, pageUrl]);
 
   const handlePause = useCallback(() => {
     void store.set('paused', 'true');

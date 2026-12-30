@@ -74,11 +74,16 @@ type EngineMessageBase =
   | { type: 'loginStatus'; text: string }
   | { type: 'loginErrorDetail'; detail: string }
   | { type: 'engineReady' }
+  | { type: 'needEngine' }
   | { type: 'reload'; reason: string }
   | { type: 'log'; text: string };
 
-/** Envelope with per-context id + sequence so duplicate deliveries can be dropped. */
-export type EngineMessage = EngineMessageBase & { ctx?: string; seq?: number };
+/** Envelope with per-context id, sequence, and navigation generation to drop stale-page messages. */
+export type EngineMessage = EngineMessageBase & {
+  ctx?: string;
+  seq?: number;
+  navGen?: number;
+};
 
 export const DEFAULT_STATE: PcareState = {
   tanggal: [],

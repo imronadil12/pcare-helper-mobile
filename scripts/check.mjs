@@ -2622,4 +2622,60 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   h2.sandbox.PCareCore.pause();
 }
 
+// 4af. Navigation generation fencing (navGen) + Login page guard
+{
+  // Part 1: ENGINE_INJECTION refuses to initialize on /eclaim/Login
+  const loginMessages = [];
+  const loginSandbox = {
+    location: { pathname: '/eclaim/Login' },
+    document: {
+      readyState: 'complete',
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    ReactNativeWebView: { __noScheme: true, postMessage: (raw) => loginMessages.push(JSON.parse(raw)) },
+    setTimeout: () => 0,
+    clearTimeout() {},
+    console,
+  };
+  loginSandbox.window = loginSandbox;
+  vm.runInNewContext(ENGINE_INJECTION, loginSandbox);
+  assert.equal(loginSandbox.__pcareHelperLoaded, undefined, 'Engine must not initialize on /eclaim/Login');
+  assert.equal(loginMessages.length, 0, 'Engine must not post engineReady from /eclaim/Login');
+
+  // Part 2: Outgoing page keeps stale navGen when non-rebind probe fires; rebind updates navGen
+  const navMessages = [];
+  const navSandbox = {
+    location: { pathname: '/eclaim/EntriDaftarDokkel' },
+    document: {
+      readyState: 'complete',
+      getElementById: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    ReactNativeWebView: { __noScheme: true, postMessage: (raw) => navMessages.push(JSON.parse(raw)) },
+    setTimeout: () => 0,
+    clearTimeout() {},
+    console,
+  };
+  navSandbox.window = navSandbox;
+  vm.runInNewContext(`if (!window.__pcareHelperLoaded) { window.__pcareNavGen = 3; }\n${ENGINE_INJECTION}`, navSandbox);
+  const firstReady = navMessages.find((m) => m.type === 'engineReady');
+  assert.ok(firstReady && firstReady.navGen === 3, `Expected navGen=3 on initial load, got ${JSON.stringify(firstReady)}`);
+
+  // Simulate non-rebind injection for newer navGen=4 hitting an outgoing page before commit
+  navMessages.length = 0;
+  vm.runInNewContext(`if (!window.__pcareHelperLoaded) { window.__pcareNavGen = 4; }\n${ENGINE_INJECTION}`, navSandbox);
+  navSandbox.PCareCore.__announce();
+  const staleReady = navMessages.find((m) => m.type === 'engineReady');
+  assert.ok(staleReady && staleReady.navGen === 3, 'Outgoing page must retain stale navGen=3 so PcareScreen drops it');
+
+  // Simulate onLoadEnd allowRebind=true updating a surviving document to navGen=4
+  navMessages.length = 0;
+  vm.runInNewContext(`window.__pcareNavGen = 4;\n${ENGINE_INJECTION}\nwindow.PCareCore.__announce();`, navSandbox);
+  const reboundReady = navMessages.find((m) => m.type === 'engineReady');
+  assert.ok(reboundReady && reboundReady.navGen === 4, 'Rebound surviving document must report updated navGen=4');
+}
+
 console.log('All verification checks passed!');

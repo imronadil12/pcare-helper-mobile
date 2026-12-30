@@ -23,6 +23,9 @@ export const DESKTOP_USER_AGENT =
  */
 export const ENGINE_SOURCE = `(() => {
   if (window.__pcareHelperLoaded) return;
+  try {
+    if (/(^|\\/)login(\\/|$)/i.test(String((window.location && window.location.pathname) || ''))) return;
+  } catch (e) {}
   window.__pcareHelperLoaded = true;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -177,7 +180,9 @@ export const ENGINE_SOURCE = `(() => {
       if (payload.text === lastStatus) return;
       lastStatus = payload.text;
     }
-    const json = JSON.stringify(Object.assign({}, payload, { ctx: ctx, seq: ++msgSeq }));
+    const meta = { ctx: ctx, seq: ++msgSeq };
+    if (typeof window.__pcareNavGen === 'number') meta.navGen = window.__pcareNavGen;
+    const json = JSON.stringify(Object.assign({}, payload, meta));
     const bridge =
       window.ReactNativeWebView &&
       typeof window.ReactNativeWebView.postMessage === 'function';
