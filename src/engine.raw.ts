@@ -1,13 +1,3 @@
-export const PCARE_URL = 'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Login';
-
-/** True for any page on the BPJS domain (the mobile login redirects across subdomains). */
-export function isPcareUrl(url: string): boolean {
-  return /^https:\/\/([\w-]+\.)*bpjs-kesehatan\.go\.id(\/|$)/.test(url);
-}
-
-export const DESKTOP_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36';
-
 /**
  * Faithful port of the Chrome extension's `content.js` (v1.4.1) engine, as
  * specified in ANDROID_PORT.md section 6.4. Only the storage/messaging surface
@@ -222,7 +212,8 @@ export const ENGINE_SOURCE = `(() => {
     }
     post(Object.assign({}, payload, { id: id }));
   });
-  window.__pcareResolve = (id, result) => {
+  window.__pcareResolve = (id, result, targetCtx) => {
+    if (targetCtx && targetCtx !== ctx) return;
     const req = pending[id];
     if (req) { delete pending[id]; req.resolve(result); }
   };
@@ -1694,74 +1685,6 @@ export const ENGINE_SOURCE = `(() => {
     return summary;
   }
 
-  async function checkRiwayatForDate(reqId, isoDate) {
-    try {
-      const bgCfg = buildBgRiwayatConfig();
-      if (bgCfg && isoDate) {
-        const bgRes = await fetchBgRiwayatForDate(bgCfg, isoDate, null);
-        if (bgRes && bgRes.ok && bgRes.summary) {
-          post({
-            type: 'riwayatCount',
-            date: bgRes.summary.date,
-            total: bgRes.summary.total,
-            konseling: bgRes.summary.konseling,
-          });
-          post({
-            type: 'riwayatResult',
-            id: reqId,
-            ok: true,
-            date: bgRes.summary.date,
-            total: bgRes.summary.total,
-            konseling: bgRes.summary.konseling,
-          });
-          return;
-        }
-      }
-      const sec = findRiwayatSection();
-      if (!sec) {
-        post({
-          type: 'riwayatResult',
-          id: reqId,
-          ok: false,
-          error: 'Open Pendaftaran Pasien page first.',
-        });
-        return;
-      }
-      const summary = await fetchSingleRiwayat(sec, isoDate, null);
-      if (!summary) {
-        post({
-          type: 'riwayatResult',
-          id: reqId,
-          ok: false,
-          error: 'Could not read Riwayat count. Scroll down to Riwayat Pendaftaran Peserta and tap Refresh.',
-        });
-        return;
-      }
-      lastRiwayatSig = summary.date + ':' + summary.total + ':' + summary.konseling;
-      post({
-        type: 'riwayatCount',
-        date: summary.date,
-        total: summary.total,
-        konseling: summary.konseling,
-      });
-      post({
-        type: 'riwayatResult',
-        id: reqId,
-        ok: true,
-        date: summary.date,
-        total: summary.total,
-        konseling: summary.konseling,
-      });
-    } catch (e) {
-      post({
-        type: 'riwayatResult',
-        id: reqId,
-        ok: false,
-        error: String((e && e.message) || e || 'Failed to read Riwayat'),
-      });
-    }
-  }
-
   async function scanRiwayatDates(reqId, isoDates) {
     if (riwayatScanActive) {
       post({ type: 'riwayatScanDone', id: reqId, ok: false, scanned: 0, error: 'Scan already running.' });
@@ -2792,12 +2715,7 @@ export const ENGINE_SOURCE = `(() => {
           const date = tanggal[0];
           const remaining = dateGoals[date] || 0;
           if (remaining <= 0) {
-            tanggal.shift();
-            delete dateGoals[date];
-            delete initialGoals[date];
-            await set('tanggal', JSON.stringify(tanggal));
-            await saveMap('dateGoals', dateGoals);
-            await saveMap('initialGoals', initialGoals);
+            await request({ type: 'completeDate', date: date }, 5000);
             continue;
           }
           if (!initialGoals[date] || initialGoals[date] < remaining) {
@@ -2914,8 +2832,7 @@ export const ENGINE_SOURCE = `(() => {
 
           // Wait only for AJAX started by fastOptions (never blocked by persistent background polls).
           await waitAjaxDelta(baseAjax, 2500);
-          // Only clear visible alerts so hidden static alert containers remain in the DOM.
-          [...document.querySelectorAll('.alert, .notify')].filter(isVisible).forEach((el) => el.remove());
+          clearStaleAlerts();
           const btn = await waitSimpanButton(3000);
           if (abortReason === 'paused') {
             abortReason = null;
@@ -3100,9 +3017,6 @@ export const ENGINE_SOURCE = `(() => {
       status('PAUSED');
     },
     __announce: () => { signalReady(); },
-    checkRiwayat: (reqId, isoDate) => {
-      void checkRiwayatForDate(reqId, isoDate);
-    },
     scanRiwayatDates: (reqId, isoDates) => {
       void scanRiwayatDates(reqId, isoDates);
     },
@@ -3165,5 +3079,3 @@ export const ENGINE_SOURCE = `(() => {
     window.addEventListener('load', announceWhenReady);
   }
 })();`;
-
-export const ENGINE_INJECTION = `${ENGINE_SOURCE}\ntrue;`;

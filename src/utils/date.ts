@@ -61,14 +61,6 @@ export function formatDisplayDate(iso: string): string {
   return `${DAYS[date.getDay()]}, ${date.getDate()} ${MONTHS[date.getMonth()]} ${date.getFullYear()}`;
 }
 
-/** `2026-08-20` -> `20 Aug`. */
-export function formatShortDate(iso: string): string {
-  if (!DATE_KEY_RE.test(iso)) return iso;
-  const [y, m, d] = iso.split('-').map(Number);
-  const date = new Date(y, m - 1, d);
-  return `${date.getDate()} ${MONTHS[date.getMonth()]}`;
-}
-
 /** `(2026, 7)` -> `August 2026` (month is 0-based). */
 export function formatMonthYear(year: number, month: number): string {
   return `${FULL_MONTHS[month]} ${year}`;

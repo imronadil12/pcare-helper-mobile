@@ -20,14 +20,6 @@ export function formatDelaySeconds(ms: number): string {
   return String(Number((ms / 1000).toFixed(2)));
 }
 
-/** Parses a seconds input (accepting `.` or `,`) into ms, or NaN if empty/invalid. */
-export function parseDelaySecondsToMs(raw: string): number {
-  const normalized = raw.trim().replace(',', '.');
-  if (!normalized || normalized === '.') return Number.NaN;
-  const seconds = Number(normalized);
-  return Number.isFinite(seconds) ? Math.round(seconds * 1000) : Number.NaN;
-}
-
 type Listener = () => void;
 
 /**
@@ -48,6 +40,8 @@ class StateStore {
   private listeners = new Set<Listener>();
   private persistChain: Promise<void> = Promise.resolve();
   private readyPromise: Promise<void> | null = null;
+  private mutatedBeforeLoad = false;
+  private loaded = false;
 
   /** Resolves once the persisted snapshot has been read from disk. */
   get ready(): Promise<void> {
@@ -59,12 +53,13 @@ class StateStore {
       this.readyPromise = (async () => {
         try {
           const raw = await AsyncStorage.getItem(STORAGE_KEY);
-          if (!raw) return;
+          if (!raw || this.mutatedBeforeLoad) return;
           const parsed = JSON.parse(raw) as Partial<PcareState>;
           this.state = this.sanitize(parsed);
         } catch (e) {
           console.warn('[store] failed to load persisted state', e);
         } finally {
+          this.loaded = true;
           this.notify();
         }
       })();
@@ -276,21 +271,16 @@ class StateStore {
     });
   }
 
-  /** Removes saved history for dates no longer in the active queue. */
-  clearCompletedHistory(): void {
-    this.mutate((s) => {
-      const queued = new Set(s.tanggal);
-      const next: Record<string, DateRecord> = {};
-      Object.entries(s.dateHistory).forEach(([date, rec]) => {
-        if (queued.has(date)) next[date] = rec;
-      });
-      return { ...s, dateHistory: next };
-    });
+  /** Atomically removes a completed date from the queue and awaits persistence. */
+  async completeDate(date: string): Promise<void> {
+    this.removeDate(date);
+    await this.persistChain;
   }
 
   private mutate(produce: (state: PcareState) => PcareState): void {
     const next = produce(this.state);
     if (next === this.state) return;
+    if (!this.loaded) this.mutatedBeforeLoad = true;
     this.state = next;
     this.notify();
     this.persistChain = this.persistChain

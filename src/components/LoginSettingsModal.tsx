@@ -109,6 +109,13 @@ export function LoginSettingsModal({ visible, onClose }: Props) {
     setShowPassword(false);
   };
 
+  // Clear in-progress credentials and reveal state whenever the modal closes.
+  useEffect(() => {
+    if (visible) return;
+    resetForm();
+    setFeedback(null);
+  }, [visible]);
+
   const startAdd = () => {
     setEditingId(null);
     setAdding(true);

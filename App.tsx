@@ -3,7 +3,7 @@ import { JetBrainsMono_400Regular } from '@expo-google-fonts/jetbrains-mono/400R
 import { JetBrainsMono_600SemiBold } from '@expo-google-fonts/jetbrains-mono/600SemiBold';
 import { useFonts } from 'expo-font';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { PcareScreen } from './src/PcareScreen';
@@ -16,15 +16,16 @@ export default function App() {
     JetBrainsMono_400Regular,
     JetBrainsMono_600SemiBold,
   });
+  const [storeReady, setStoreReady] = useState(false);
 
   useEffect(() => {
-    Promise.all([store.load(), credentialStore.load()]).catch((error) =>
-      console.warn('[store] init failed', error),
-    );
+    Promise.all([store.load(), credentialStore.load()])
+      .catch((error) => console.warn('[store] init failed', error))
+      .finally(() => setStoreReady(true));
   }, []);
 
-  // Wait for the hand-drawn/mono fonts so the first frame uses them.
-  if (!fontsLoaded && !fontError) return null;
+  // Wait for fonts and persisted settings so the first frame has saved state.
+  if ((!fontsLoaded && !fontError) || !storeReady) return null;
 
   return (
     <SafeAreaProvider>

@@ -49,17 +49,9 @@ type EngineMessageBase =
   | { type: 'getState'; id: number }
   | { type: 'setState'; id: number; key: StateKey; value: string }
   | { type: 'fetchNumber'; id: number }
+  | { type: 'completeDate'; id: number; date: string }
   | { type: 'recordSaved'; date: string }
   | { type: 'riwayatCount'; date: string; total: number; konseling: number | null }
-  | {
-      type: 'riwayatResult';
-      id: number;
-      ok: boolean;
-      date?: string;
-      total?: number;
-      konseling?: number | null;
-      error?: string;
-    }
   | { type: 'riwayatScanProgress'; id: number; done: number; total: number; date: string }
   | {
       type: 'riwayatScanDone';

@@ -11,6 +11,8 @@ import { ENGINE_SOURCE } from './engine.compiled';
 export { ENGINE_SOURCE };
 
 export const PCARE_URL = 'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Login';
+export const PCARE_LOGOUT_URL =
+  'https://pcarejkn.bpjs-kesehatan.go.id/eclaim/Home/Logout';
 
 /** True for any page on the BPJS domain (the mobile login redirects across subdomains). */
 export function isPcareUrl(url: string): boolean {

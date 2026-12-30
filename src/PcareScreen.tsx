@@ -46,6 +46,7 @@ import {
   DESKTOP_USER_AGENT,
   ENGINE_INJECTION,
   isPcareUrl,
+  PCARE_LOGOUT_URL,
   PCARE_URL,
 } from './engine';
 import { store } from './store';
@@ -100,7 +101,8 @@ export function PcareScreen() {
   const screen = Dimensions.get('screen');
   const screenW = Platform.OS === 'web' ? width : screen.width;
   const screenH = Platform.OS === 'web' ? height : screen.height;
-  const isTabletLandscape = Math.min(screenW, screenH) >= 600 && screenW > screenH;
+  const isTabletLandscape =
+    width >= 820 && Math.min(screenW, screenH) >= 600 && screenW > screenH;
   const isPhoneLandscape = screenW > screenH && !isTabletLandscape;
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
   const credentials = useSyncExternalStore(
@@ -249,11 +251,12 @@ export function PcareScreen() {
   );
 
   const resolve = useCallback(
-    (id: number, result: unknown) => {
+    (id: number, result: unknown, targetCtx?: string) => {
       // The payload is double-stringified so it lands in the page as a valid
       // JSON string literal regardless of quotes/backslashes inside.
+      const ctxArg = targetCtx ? `, ${JSON.stringify(targetCtx)}` : '';
       const expression =
-        `window.__pcareResolve && window.__pcareResolve(${id}, ${JSON.stringify(JSON.stringify(result))}); true;`;
+        `window.__pcareResolve && window.__pcareResolve(${id}, ${JSON.stringify(JSON.stringify(result))}${ctxArg}); true;`;
       inject(expression);
     },
     [inject],
@@ -282,30 +285,49 @@ export function PcareScreen() {
         console.log('[status]', message.text);
       }
 
+      const reqGen = navGenRef.current;
+      const reqCtx = message.ctx;
+      const resolveIfCurrent = (id: number, result: unknown) => {
+        if (navGenRef.current !== reqGen) return;
+        resolve(id, result, reqCtx);
+      };
+
       switch (message.type) {
         case 'getState':
-          resolve(message.id, store.get());
+          resolve(message.id, store.get(), reqCtx);
           break;
         case 'setState':
           store
             .set(message.key, message.value)
-            .then(() => resolve(message.id, { ok: true }))
+            .then(() => resolveIfCurrent(message.id, { ok: true }))
             .catch((error) => {
               console.warn('[bridge] setState failed', error);
-              resolve(message.id, { ok: false });
+              resolveIfCurrent(message.id, { ok: false });
+            });
+          break;
+        case 'completeDate':
+          store
+            .completeDate(message.date)
+            .then(() => resolveIfCurrent(message.id, { ok: true }))
+            .catch((error) => {
+              console.warn('[bridge] completeDate failed', error);
+              resolveIfCurrent(message.id, { ok: false });
             });
           break;
         case 'fetchNumber':
           if (isWebDevMock) {
             mockCardSeqRef.current += 1;
             const fakeCard = `000999${String(mockCardSeqRef.current).padStart(7, '0')}`;
-            setTimeout(() => resolve(message.id, { ok: true, numbers: fakeCard }), 120);
+            setTimeout(
+              () => resolveIfCurrent(message.id, { ok: true, numbers: fakeCard }),
+              120,
+            );
             break;
           }
           fetchNextNumber()
-            .then((numbers) => resolve(message.id, { ok: true, numbers }))
+            .then((numbers) => resolveIfCurrent(message.id, { ok: true, numbers }))
             .catch((error) =>
-              resolve(message.id, {
+              resolveIfCurrent(message.id, {
                 ok: false,
                 error: error instanceof Error ? error.message : String(error),
               }),
@@ -510,7 +532,6 @@ export function PcareScreen() {
     markEngineNotReady,
     pageUrl,
     state.autoLoginEnabled,
-    state.paused,
   ]);
 
   // Custom-scheme signals from the page. Returning false cancels the
@@ -746,9 +767,15 @@ export function PcareScreen() {
     reloadWebView('Reloading…');
   }, [reloadWebView]);
 
-  /** Wipes Android WebView HttpOnly cookies + disk cache via a brief incognito mount, keeping saved logins and queue. */
+  /**
+   * Clears PCARE session state while keeping saved logins and queue.
+   * Android wipes WebView HttpOnly cookies + disk cache via a brief incognito mount;
+   * iOS WKWebView incognito does not touch the default cookie store, so we clear web
+   * storage and hit PCARE's server-side Logout endpoint to expire the session cookie.
+   */
   const handleClearSession = useCallback(() => {
     if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
+    const wasOnApp = isPcareAppUrl(currentUrlRef.current);
     autoReloadCountRef.current = 0;
     resumeDesktopAfterLoginRef.current = false;
     loginScriptReadyRef.current = false;
@@ -758,6 +785,20 @@ export function PcareScreen() {
     statusTextRef.current = 'Clearing cache…';
     setStatusText('Clearing cache…');
     setSiteMode('phone');
+    if (Platform.OS === 'ios') {
+      const targetUrl = wasOnApp ? PCARE_LOGOUT_URL : PCARE_URL;
+      inject(
+        `(function(){try{localStorage.clear();sessionStorage.clear();}catch(e){}try{document.cookie.split(';').forEach(function(c){var k=c.split('=')[0].trim();if(k){document.cookie=k+'=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/';}});}catch(e){}})();true;`,
+      );
+      currentUrlRef.current = targetUrl;
+      setStartUrl(targetUrl);
+      setPageUrl(targetUrl);
+      clearTimerRef.current = setTimeout(() => {
+        clearTimerRef.current = null;
+        setWebViewKey((key) => key + 1);
+      }, 120);
+      return;
+    }
     currentUrlRef.current = PCARE_URL;
     setStartUrl(PCARE_URL);
     setPageUrl(PCARE_URL);
@@ -772,7 +813,7 @@ export function PcareScreen() {
       setClearingSession(false);
       setWebViewKey((key) => key + 1);
     }, 350);
-  }, [markEngineNotReady]);
+  }, [inject, markEngineNotReady]);
 
   // Auto-reload only on genuine stalls / repeated failures — never during CAPTCHA or login.
   const triggerAutoReload = useCallback(
@@ -806,15 +847,18 @@ export function PcareScreen() {
     statusTextRef.current = statusText;
   }, [statusText]);
 
-  const autoReloadDelayMs =
-    statusText === 'Refresh page required'
-      ? REFRESH_AUTO_RELOAD_MS
+  const autoReloadCapped = autoReloadCountRef.current >= 3;
+  const autoReloadDelayMs = uiBusy
+    ? null
+    : statusText === 'Refresh page required'
+      ? (autoReloadCapped ? null : REFRESH_AUTO_RELOAD_MS)
       : statusText === 'Solve the human check…' ||
           statusText === 'Solve the human check to sign in…'
         ? HUMAN_CHECK_AUTO_RELOAD_MS
         : null;
 
-  // Auto-reload if the Refresh banner stays unpressed (>3s) or human check stays stuck (>12s).
+  // Auto-reload if the Refresh banner stays unpressed (>3s, capped at 3 retries)
+  // or human check stays stuck (>12s), pausing whenever a modal/sheet is open.
   useEffect(() => {
     if (autoReloadDelayMs === null) {
       setAutoReloadCountdown(null);
@@ -828,7 +872,12 @@ export function PcareScreen() {
       if (leftMs <= 0) {
         clearInterval(interval);
         setAutoReloadCountdown(null);
-        handleReload();
+        if (statusText === 'Refresh page required') {
+          autoReloadCountRef.current += 1;
+          reloadWebView('Auto-reloading…');
+        } else {
+          reloadWebView('Reloading…');
+        }
         return;
       }
       const nextSeconds = Math.ceil(leftMs / 1000);
@@ -839,7 +888,7 @@ export function PcareScreen() {
       );
     }, 250);
     return () => clearInterval(interval);
-  }, [autoReloadDelayMs, handleReload, statusText]);
+  }, [autoReloadDelayMs, reloadWebView, statusText]);
 
   // Stuck-page watchdog: reloads if a running PCARE page hangs loading (>35s)
   // or makes zero status progress (>65s), strictly skipping CAPTCHA/login/idle states.
@@ -1747,9 +1796,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.primary,
     borderWidth: 1,
     borderColor: colors.paperRecessed,
-  },
-  utilityDisabled: {
-    opacity: 0.38,
   },
   utilityPressed: {
     opacity: 0.72,

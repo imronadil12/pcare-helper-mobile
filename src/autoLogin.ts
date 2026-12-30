@@ -31,13 +31,16 @@ const LOGIN_DIAG_SNIPPET = `
       var jq = window.jQuery || window.$;
       if (!jq || typeof jq !== 'function' || window.__pcareLoginDiag) return;
       window.__pcareLoginDiag = true;
-      jq(document).on('ajaxComplete.pcareLoginDiag', function (_e, xhr, settings) {
+      function reportLoginXhr(xhr, settings) {
         try {
+          if (!xhr || xhr.__pcareLoginDiagDone) return;
           var url = String((settings && settings.url) || '');
           if (!/\\/Login\\/login(?:\\?|$)/i.test(url)) return;
-          var json = xhr && xhr.responseJSON;
+          if (xhr.readyState !== 4) return;
+          xhr.__pcareLoginDiagDone = true;
+          var json = xhr.responseJSON;
           var code = json && json.metaData ? json.metaData.code : null;
-          var httpStatus = xhr ? xhr.status : 0;
+          var httpStatus = xhr.status || 0;
           if (httpStatus >= 400 || (code !== null && String(code) !== '200')) {
             var mixed = settings && settings.data
               ? (typeof settings.data === 'string' ? settings.data : JSON.stringify(settings.data))
@@ -59,7 +62,7 @@ const LOGIN_DIAG_SNIPPET = `
               .filter(Boolean)
               .join(',');
             var pem = String(window.HYBRID_SERVER_PUBKEY_PEM || '').replace(/-----[^-]+-----/g, '').replace(/\\s+/g, '');
-            var respText = String((xhr && xhr.responseText) || '').replace(/\\s+/g, ' ').slice(0, 220);
+            var respText = String(xhr.responseText || '').replace(/\\s+/g, ' ').slice(0, 220);
             var detail =
               'HTTP ' + httpStatus + ' | ' + ver + ' len=' + mixed.length +
               ' | hp=' + (hasHp ? 1 : 0) + ' csrf=' + csrfLen + ' ts=' + tsLen +
@@ -79,6 +82,25 @@ const LOGIN_DIAG_SNIPPET = `
             }
           }
         } catch (err) {}
+      }
+      // Also inspect the XHR directly after ajaxSend because PCARE's SharedJS
+      // errorHandler throws on plain-text 403/500/502, skipping ajaxComplete.
+      jq(document).on('ajaxSend.pcareLoginDiag', function (_e, xhr, settings) {
+        try {
+          var url = String((settings && settings.url) || '');
+          if (!xhr || !/\\/Login\\/login(?:\\?|$)/i.test(url)) return;
+          var ticks = 0;
+          var poll = window.setInterval(function () {
+            ticks += 1;
+            if (xhr.readyState === 4 || xhr.__pcareLoginDiagDone || ticks >= 70) {
+              window.clearInterval(poll);
+              if (xhr.readyState === 4) reportLoginXhr(xhr, settings);
+            }
+          }, 300);
+        } catch (err) {}
+      });
+      jq(document).on('ajaxComplete.pcareLoginDiag', function (_e, xhr, settings) {
+        reportLoginXhr(xhr, settings);
       });
     } catch (err) {}
   }

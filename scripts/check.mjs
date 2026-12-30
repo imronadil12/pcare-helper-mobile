@@ -53,7 +53,7 @@ const { createAutoLoginInjection, isPcareAppUrl, isPcareLoginUrl } = await impor
 );
 const { credentialStore } = await import('../src/credentials.ts');
 const { ENGINE_INJECTION } = await import('../src/engine.ts');
-const { formatDelaySeconds, parseDelaySecondsToMs, store } = await import(
+const { formatDelaySeconds, store } = await import(
   '../src/store.ts'
 );
 const { buildMonthGrid, expandDateRange, getPastDateKeys, selectCalendarDate } = await import(
@@ -176,19 +176,12 @@ assert.ok(r3.error && r3.added === 0 && r3.skipped === 3);
 // Default delay is 8 s (8000 ms)
 assert.equal(store.get().delayMs, 8000);
 assert.equal(formatDelaySeconds(store.get().delayMs), '8');
-
-// Delay seconds <-> ms formatting & parsing (both `.` and `,` locales)
 assert.equal(formatDelaySeconds(300), '0.3');
 assert.equal(formatDelaySeconds(1000), '1');
 assert.equal(formatDelaySeconds(1500), '1.5');
-assert.equal(parseDelaySecondsToMs('0.3'), 300);
-assert.equal(parseDelaySecondsToMs('1,5'), 1500);
-assert.equal(parseDelaySecondsToMs('2'), 2000);
-assert.ok(Number.isNaN(parseDelaySecondsToMs('')));
-assert.ok(Number.isNaN(parseDelaySecondsToMs('.')));
-store.setDelay(parseDelaySecondsToMs('0.1'));
+store.setDelay(100);
 assert.equal(store.get().delayMs, 200);
-store.setDelay(parseDelaySecondsToMs('1,5'));
+store.setDelay(1500);
 assert.equal(store.get().delayMs, 1500);
 
 // ---- 2b. Credential library: migration, add, dedup, select, edit, remove ----
@@ -541,12 +534,17 @@ function createEngineHarness(
           if (msg.key === 'paused') state.paused = msg.value !== 'false';
           else if (msg.key === 'delayMs') state.delayMs = Number(msg.value);
           else state[msg.key] = JSON.parse(msg.value);
-          sandbox.__pcareResolve(msg.id, JSON.stringify({ ok: true }));
+          sandbox.__pcareResolve(msg.id, JSON.stringify({ ok: true }), msg.ctx);
+        } else if (msg.type === 'completeDate') {
+          state.tanggal = (state.tanggal || []).filter((d) => d !== msg.date);
+          delete state.dateGoals[msg.date];
+          delete state.initialGoals[msg.date];
+          sandbox.__pcareResolve(msg.id, JSON.stringify({ ok: true }), msg.ctx);
         } else if (msg.type === 'fetchNumber') {
           fetchCalls += 1;
           const num = '000123456789' + fetchCalls;
           if (elements.lblnokartu && !preserveCardOnFetch) elements.lblnokartu.innerText = num;
-          sandbox.__pcareResolve(msg.id, JSON.stringify({ ok: true, numbers: num }));
+          sandbox.__pcareResolve(msg.id, JSON.stringify({ ok: true, numbers: num }), msg.ctx);
         }
       },
     },
@@ -1349,10 +1347,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   store.recordRiwayat('2026-12-07', 550, null);
   assert.equal(store.get().dateHistory['2026-12-07']?.riwayatTotal, 550);
   assert.equal(store.get().dateHistory['2026-12-07']?.riwayatKonseling, undefined);
-  store.clearCompletedHistory();
-  assert.equal(store.get().dateHistory['2026-12-07'], undefined);
 
-  // Engine checkRiwayat against PCARE Riwayat DOM (server-side DataTables with Konseling->Imunisasi boundary)
+  // Engine scanRiwayatDates against PCARE Riwayat DOM (server-side DataTables with Konseling->Imunisasi boundary)
   let riwayatRefreshed = 0;
   const dateInput = {
     id: 'txtTglDaftar',
@@ -1430,19 +1426,19 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     return origQueryAll(sel);
   };
 
-  h.sandbox.PCareCore.checkRiwayat(77, '2026-12-07');
+  h.sandbox.PCareCore.scanRiwayatDates(77, ['2026-12-07']);
   const dl = Date.now() + 4000;
-  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatResult' && m.id === 77)) {
+  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatScanDone' && m.id === 77)) {
     await wait(50);
   }
-  const resultMsg = h.messages.find((m) => m.type === 'riwayatResult' && m.id === 77);
-  assert.ok(resultMsg && resultMsg.ok === true, `Expected ok riwayatResult, got ${JSON.stringify(resultMsg)}`);
-  assert.equal(riwayatRefreshed, 1, 'Must click Riwayat Refresh button');
-  assert.equal(dateInput.value, '07-12-2026', 'Must set Riwayat date input to DD-MM-YYYY');
+  const doneMsg = h.messages.find((m) => m.type === 'riwayatScanDone' && m.id === 77);
+  const countMsg = h.messages.find((m) => m.type === 'riwayatCount' && m.date === '2026-12-07');
+  assert.ok(doneMsg && doneMsg.ok === true, `Expected ok riwayatScanDone, got ${JSON.stringify(doneMsg)}`);
+  assert.ok(riwayatRefreshed >= 1, 'Must click Riwayat Refresh button');
   assert.equal(jenisSelect.value, 'false', 'Must select Kunjungan Sehat');
-  assert.equal(resultMsg.date, '2026-12-07');
-  assert.equal(resultMsg.total, 543);
-  assert.equal(resultMsg.konseling, 515, 'Must detect exact Konseling boundary count (515)');
+  assert.ok(countMsg, 'Must emit riwayatCount for scanned date');
+  assert.equal(countMsg.total, 543);
+  assert.equal(countMsg.konseling, 515, 'Must detect exact Konseling boundary count (515)');
 }
 
 // 4u. getPastDateKeys(30) + scanRiwayatDates batch scan & cancel
@@ -1672,13 +1668,14 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       return origQueryAll(sel);
     };
 
-    h.sandbox.PCareCore.checkRiwayat(99, '2026-12-07');
+    h.sandbox.PCareCore.scanRiwayatDates(99, ['2026-12-07']);
     const dl = Date.now() + 5000;
-    while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatResult' && m.id === 99)) {
+    while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatScanDone' && m.id === 99)) {
       await wait(40);
     }
-    const res = h.messages.find((m) => m.type === 'riwayatResult' && m.id === 99);
-    assert.ok(res && res.ok === true, `Expected ok result, got ${JSON.stringify(res)}`);
+    const done = h.messages.find((m) => m.type === 'riwayatScanDone' && m.id === 99);
+    const res = h.messages.find((m) => m.type === 'riwayatCount' && m.date === '2026-12-07');
+    assert.ok(done && done.ok === true && res, `Expected ok result, got ${JSON.stringify(done)}`);
     assert.equal(res.total, allRows.length);
     assert.equal(res.konseling, expectedKonseling, `Expected Konseling=${expectedKonseling}, got ${res.konseling}`);
     assert.ok(pageJumps <= maxJumps, `Expected <= ${maxJumps} page jumps, took ${pageJumps}`);
@@ -1792,14 +1789,15 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     return origQueryAll(sel);
   };
 
-  h.sandbox.PCareCore.checkRiwayat(101, '2026-12-07');
+  h.sandbox.PCareCore.scanRiwayatDates(101, ['2026-12-07']);
   const dl = Date.now() + 4000;
-  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatResult' && m.id === 101)) {
+  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatScanDone' && m.id === 101)) {
     await wait(40);
   }
-  const res = h.messages.find((m) => m.type === 'riwayatResult' && m.id === 101);
+  const done = h.messages.find((m) => m.type === 'riwayatScanDone' && m.id === 101);
+  const res = h.messages.find((m) => m.type === 'riwayatCount' && m.date === '2026-12-07');
   assert.equal(badScrollHeadInit, false, 'Must NEVER call $().dataTable() on scrollHead clone');
-  assert.ok(res && res.ok === true, `Expected ok result, got ${JSON.stringify(res)}`);
+  assert.ok(done && done.ok === true && res, `Expected ok result, got ${JSON.stringify(done)}`);
   assert.equal(res.total, 543, 'Must read 543 from real scrollBody DataTable, not 0 from scrollHead');
   assert.equal(res.konseling, 515, 'Must read exact Konseling=515 using scrollHead column headers');
 }
@@ -1881,13 +1879,14 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     return origQueryAll(sel);
   };
 
-  h.sandbox.PCareCore.checkRiwayat(102, '2026-12-07');
+  h.sandbox.PCareCore.scanRiwayatDates(102, ['2026-12-07']);
   const dl = Date.now() + 4000;
-  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatResult' && m.id === 102)) {
+  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatScanDone' && m.id === 102)) {
     await wait(40);
   }
-  const res = h.messages.find((m) => m.type === 'riwayatResult' && m.id === 102);
-  assert.ok(res && res.ok === true);
+  const done = h.messages.find((m) => m.type === 'riwayatScanDone' && m.id === 102);
+  const res = h.messages.find((m) => m.type === 'riwayatCount' && m.date === '2026-12-07');
+  assert.ok(done && done.ok === true && res);
   assert.equal(res.konseling, 515, 'Must take latest/highest No. (515) of Poli Konseling, not row count (2)');
 }
 
@@ -2049,14 +2048,14 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   // Re-run probe installation against our fakeJq document so draw.dt binds.
   h.sandbox.__pcareAjaxProbe = false;
 
-  h.sandbox.PCareCore.checkRiwayat(103, '2026-12-08');
+  h.sandbox.PCareCore.scanRiwayatDates(103, ['2026-12-08']);
   const dl = Date.now() + 4000;
-  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatResult' && m.id === 103)) {
+  while (Date.now() < dl && !h.messages.some((m) => m.type === 'riwayatScanDone' && m.id === 103)) {
     await wait(40);
   }
-  const res = h.messages.find((m) => m.type === 'riwayatResult' && m.id === 103);
-  assert.ok(res && res.ok === true, `Expected ok live-DOM result, got ${JSON.stringify(res)}`);
-  assert.equal(bulanRiwayat.value, '08-12-2026');
+  const done = h.messages.find((m) => m.type === 'riwayatScanDone' && m.id === 103);
+  const res = h.messages.find((m) => m.type === 'riwayatCount' && m.date === '2026-12-08');
+  assert.ok(done && done.ok === true && res, `Expected ok live-DOM result, got ${JSON.stringify(done)}`);
   assert.equal(kunjSakitRiwayat.value, '0');
   assert.equal(res.total, 230);
   assert.equal(res.konseling, 200, 'Must read exact latest Konseling No. (200) from #example');
@@ -2676,6 +2675,105 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   vm.runInNewContext(`window.__pcareNavGen = 4;\n${ENGINE_INJECTION}\nwindow.PCareCore.__announce();`, navSandbox);
   const reboundReady = navMessages.find((m) => m.type === 'engineReady');
   assert.ok(reboundReady && reboundReady.navGen === 4, 'Rebound surviving document must report updated navGen=4');
+}
+
+// 4ag. Cross-reload __pcareResolve ctx guard, atomic completeDate, and plain-text 403 login diag
+{
+  // Part 1: __pcareResolve ignores a reply carrying a stale page ctx
+  let seenFetchId = null;
+  let seenFetchCtx = null;
+  const h = createEngineHarness(
+    {
+      tanggal: ['2026-12-08'],
+      dateGoals: { '2026-12-08': 1 },
+      initialGoals: { '2026-12-08': 1 },
+      paused: true,
+      delayMs: 20,
+      skipped: [],
+    },
+    {
+      initialToken: 'tok-valid',
+      fastTimeout: true,
+      onSearchClick({ radio }) {
+        radio.disabled = false;
+      },
+      onMessage(msg, { sandbox }) {
+        if (msg.type === 'fetchNumber' && seenFetchId === null) {
+          seenFetchId = msg.id;
+          seenFetchCtx = msg.ctx;
+          // Deliver a bogus reply tagged with an older page's ctx BEFORE the real reply
+          sandbox.__pcareResolve(msg.id, JSON.stringify({ ok: true, numbers: '9999999999999' }), 'stale-ctx-old-page');
+        }
+      },
+    },
+  );
+  h.sandbox.PCareCore.start();
+  const dl = Date.now() + 4000;
+  while (Date.now() < dl && h.state.tanggal.length > 0) {
+    await wait(30);
+  }
+  assert.ok(seenFetchId !== null && seenFetchCtx, 'Must issue fetchNumber with ctx');
+  assert.equal(h.elements.txtnokartu.value, '0001234567891', 'Stale-ctx reply must be ignored in favor of matching ctx');
+  assert.equal(h.messages.some((m) => m.type === 'completeDate' && m.date === '2026-12-08'), true, 'Must complete date via atomic completeDate message');
+  h.sandbox.PCareCore.pause();
+
+  // Part 2: store.completeDate removes only the completed date while preserving newly queued dates
+  assert.equal(store.addDate('2026-12-10', 2), null);
+  assert.equal(store.addDate('2026-12-11', 5), null);
+  await store.completeDate('2026-12-10');
+  assert.deepEqual(store.get().tanggal, ['2026-12-11']);
+  assert.equal(store.get().dateGoals['2026-12-10'], undefined);
+  assert.equal(store.get().dateGoals['2026-12-11'], 5);
+  store.removeDate('2026-12-11');
+
+  // Part 3: autoLogin installLoginDiag reports plain-text HTTP 403 even when ajaxComplete never fires
+  const diagPosted = [];
+  const jqHandlers = {};
+  const fakeJq = () => ({
+    on(evt, fn) { jqHandlers[evt] = fn; },
+  });
+  const loginSandbox = {
+    location: { hostname: 'pcarejkn.bpjs-kesehatan.go.id', pathname: '/eclaim/Login' },
+    navigator: { userAgent: 'TestUA/1.0' },
+    jQuery: fakeJq,
+    $: fakeJq,
+    ReactNativeWebView: { postMessage: (raw) => diagPosted.push(JSON.parse(raw)) },
+    document: {
+      cookie: 'TS01=abc',
+      createEvent: () => ({ initEvent() {} }),
+      querySelector: () => null,
+      getElementById: () => null,
+    },
+    setInterval,
+    clearInterval,
+  };
+  loginSandbox.window = loginSandbox;
+  vm.runInNewContext(
+    createAutoLoginInjection({ username: 'ayuslihana', password: 'pw', revision: 9 }),
+    loginSandbox,
+  );
+  assert.ok(typeof jqHandlers['ajaxSend.pcareLoginDiag'] === 'function', 'Must hook ajaxSend for plain-text login failures');
+  const xhr = { readyState: 1, status: 0, responseText: '' };
+  jqHandlers['ajaxSend.pcareLoginDiag'](
+    {},
+    xhr,
+    { url: '/eclaim/Login/login', data: 'mixed=v3:abc', headers: { 'x-headerplus': 'ok' } },
+  );
+  setTimeout(() => {
+    xhr.readyState = 4;
+    xhr.status = 403;
+    xhr.responseText = 'Akses username diblokir';
+    // Deliberately do NOT invoke ajaxComplete!
+  }, 40);
+  const diagDl = Date.now() + 2000;
+  while (Date.now() < diagDl && !diagPosted.some((m) => m.type === 'loginErrorDetail')) {
+    await wait(40);
+  }
+  if (loginSandbox.__pcareAutoLogin) loginSandbox.__pcareAutoLogin.stop();
+  const errStatus = diagPosted.find((m) => m.type === 'loginStatus' && m.text.includes('403'));
+  const errDetail = diagPosted.find((m) => m.type === 'loginErrorDetail');
+  assert.ok(errStatus && errStatus.text === 'Login error (403 v3)', `Expected 403 v3 login status, got ${JSON.stringify(diagPosted)}`);
+  assert.ok(errDetail && errDetail.detail.includes('Akses username diblokir'), 'Must capture plain-text 403 body even without ajaxComplete');
 }
 
 console.log('All verification checks passed!');
